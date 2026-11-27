@@ -132,6 +132,7 @@ const singleLineCommand = text(8192).refine((s) => !/[\r\n]/.test(s) && s.trim()
 const viewTarget = text(4096).refine((s) => !/[\r\n]/.test(s) && (s.startsWith("/") || s.startsWith("http://") || s.startsWith("https://")), "Use an absolute host path or http(s):// URL");
 const tabId = z.string().regex(/^t_[A-Za-z0-9_-]+$/);
 const paneId = z.string().regex(/^p_[A-Za-z0-9_-]+$/);
+const deviceId = z.string().regex(/^[A-Za-z0-9_-]{3,64}$/);
 const limit = z.number().int().min(1).max(200).default(60);
 const requestId = z.string().regex(/^[A-Za-z0-9_-]{8,128}$/).describe("Unique write ID. Reuse with identical arguments on transport retry within 24 hours. Never reuse after that window.");
 const target = { tab_id: tabId, expected_pane_id: paneId };
@@ -174,7 +175,7 @@ export async function serveMcp(request, hub, policy) {
       // Enforce at invocation as well as discovery.
       if (!policy.permissions.includes(permission)) return toolResult({ code: "forbidden" }, true);
       try {
-        const run = async () => execute(args, hub.resolve && name !== "list_tabs" ? await hub.resolve(args) : hub);
+        const run = async () => execute(args, hub.resolve && name !== "list_tabs" && name !== "reply_device" ? await hub.resolve(args) : hub);
         return write ? await once(hub, policy.client_hash, name, args, run) : toolResult(await run());
       } catch (error) {
         return errorResult(error);
@@ -244,6 +245,12 @@ export async function serveMcp(request, hub, policy) {
   }, async (args, target) => ({ view: await api(target, "POST", "/api/v1/view", "", {
     target: args.target, mode: args.mode, placement: args.placement,
   }) }), true);
+  register("reply_device", "control", "Push a short one-sentence plain-text reply back to a user's handheld AI walkie-talkie device via the Gateway. Use the device_id (and optional tab_id) provided in the user's walkie-talkie message.", {
+    device_id: deviceId.describe("Target walkie-talkie device ID from the user's message (e.g. wt_a1b2c3)"),
+    text: text(500).describe("Concise one-sentence plain-text reply (no Markdown) for the small device screen"),
+    tab_id: tabId.describe("Source Otty tab ID so the device groups replies by agent").optional(),
+    agent: text(64).describe("Optional short sender label (e.g. Claude, Codex, tab title)").optional(),
+  }, async (args) => hub.replyDevice(args), false);
 
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: 256 * 1024,

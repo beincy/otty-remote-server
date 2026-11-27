@@ -749,7 +749,7 @@ def test_official_shape_initialize_and_ping(gw_client):
         assert init["protocolVersion"] == "2025-06-18"
         assert init["serverInfo"]["name"] == "otty"
         assert "instructions" in init
-        assert len(result_of(rpc(gw_client, "tools/list"))["tools"]) == 10
+        assert len(result_of(rpc(gw_client, "tools/list"))["tools"]) == 11
         assert result_of(rpc(gw_client, "ping")) == {}
         assert rpc(gw_client, "does/not/exist").json()["error"]["code"] == -32601
     finally:

@@ -103,7 +103,7 @@ try {
   const b = await agent(B, "inst_b", { ...firstGroup, timestamp: 2 });
   assert.equal(a.updates.at(-1)[KEY].timestamp, 2);
   await connectClient();
-  assert.equal((await client.listTools()).tools.length, 8);
+  assert.equal((await client.listTools()).tools.length, 11);
   assert.deepEqual(Object.keys((await call("list_tabs")).structuredContent.instances), ["inst_a", "inst_b"]);
   const args = { tab_id: "t_inst_b", expected_pane_id: "p_inst_b", text: "test", request_id: "runtime_write_1" };
   const receipt = await call("send_message", args);
@@ -127,7 +127,7 @@ try {
   await stop();
   await start();
   await connectClient();
-  assert.equal((await client.listTools()).tools.length, 8);
+  assert.equal((await client.listTools()).tools.length, 11);
   assert.deepEqual((await call("list_tabs")).structuredContent.instances, {});
   const reconnectedA = await agent(A, "inst_a", firstGroup);
   const reconnectedB = await agent(B, "inst_b", firstGroup);

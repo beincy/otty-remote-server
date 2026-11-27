@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import json
+import logging
 import os
 import re
 import secrets
+import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -28,13 +32,53 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.datastructures import Headers
 from starlette.routing import Mount
 
-from .asr import AsrRequest, AsrSettings, transcribe
+from .asr import AsrRequest, AsrSettings, pcm16_to_wav_b64, transcribe
 from .mcp_registry import PERMISSIONS, McpRegistry, digest, mcp_permission
 from .mcp_server import GroupRouter, serve_mcp
 from .pwa import mount_pwa
+from .tts import (
+    DEFAULT_TTS_SAMPLE_RATE,
+    TtsRequest,
+    TtsSettings,
+    synthesize,
+    synthesize_pcm,
+)
+
+logger = logging.getLogger(__name__)
 
 MIN_SECRET_LENGTH = 16
 FORWARDED_METHODS = ["GET", "POST", "DELETE"]
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+TAB_ID_RE = re.compile(r"^t_[A-Za-z0-9_-]+$")
+MAX_VOICE_SECONDS = 30
+MIN_VOICE_PCM_BYTES = 3200
+DEVICE_INBOX_LIMIT = 10
+TTS_WS_CHUNK_BYTES = 2048
+TTS_PACE_INTERVAL_BYTES = 4096
+TTS_PACE_SLEEP_SECS = 0.045
+
+
+def normalize_device_id(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    candidate = value.strip()
+    return candidate if DEVICE_ID_RE.fullmatch(candidate) else ""
+
+
+def format_walkie_message(text: str, device_id: str, tab_id: str) -> str:
+    """Append concise reply instructions so the agent responds via MCP reply_device."""
+    clean = text.strip()
+    if not device_id:
+        return clean
+    tab_hint = f'、tab_id="{tab_id}"' if tab_id else ""
+    return (
+        f"{clean}\n\n"
+        f"[对讲机回复要求] 此消息来自用户的手持 AI 对讲机（device_id={device_id}"
+        f"{f', tab_id={tab_id}' if tab_id else ''}）。"
+        f"处理完成后，请务必调用 Otty MCP 的 reply_device 工具，"
+        f'传入 device_id="{device_id}"{tab_hint}，'
+        f"用一句话（不超过60字、纯文本无Markdown）简短汇报结果。"
+    )
 
 
 def token_digest(token: str) -> str:
@@ -93,6 +137,8 @@ class InstanceSession:
     websocket: WebSocket
     pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     subscribers: set[WebSocket] = field(default_factory=set)
+    ws_devices: dict[WebSocket, str] = field(default_factory=dict)
+    device_inbox: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     last_tabs: list[dict[str, Any]] | None = None
     # Identifies one tunnel connection; stale MCP pushes after a reconnect
     # carry an old connection_id and are ignored.
@@ -105,6 +151,173 @@ class InstanceSession:
     def matches_token(self, candidate: str) -> bool:
         return secrets.compare_digest(self.token_hash, token_digest(candidate))
 
+    def bind_device(self, ws: WebSocket, device_id: str) -> str:
+        clean = normalize_device_id(device_id)
+        if clean:
+            self.ws_devices[ws] = clean
+        return clean
+
+    def unbind_device(self, ws: WebSocket) -> None:
+        self.ws_devices.pop(ws, None)
+
+    def has_online_device(self, device_id: str) -> bool:
+        return any(
+            dev == device_id and ws in self.subscribers
+            for ws, dev in self.ws_devices.items()
+        )
+
+    def resolve_tab_label(self, tab_id: str | None) -> str:
+        if not tab_id or not self.last_tabs:
+            return ""
+        for tab in self.last_tabs:
+            if isinstance(tab, dict) and tab.get("id") == tab_id:
+                for key in ("title", "agent", "id"):
+                    val = tab.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()[:64]
+        return ""
+
+    async def flush_device_inbox(self, ws: WebSocket, device_id: str) -> int:
+        queued = self.device_inbox.pop(device_id, [])
+        if not queued:
+            return 0
+        sent = 0
+        for idx, item in enumerate(queued):
+            try:
+                await ws.send_json(item)
+                sent += 1
+            except (OSError, RuntimeError, WebSocketDisconnect):
+                self.device_inbox[device_id] = queued[idx:]
+                break
+        return sent
+
+    async def push_device_reply(
+        self,
+        device_id: str,
+        text: str,
+        *,
+        tab_id: str | None = None,
+        agent: str | None = None,
+    ) -> dict[str, Any]:
+        resolved_agent = (agent or "").strip() or self.resolve_tab_label(tab_id) or "Agent"
+        payload: dict[str, Any] = {
+            "type": "event",
+            "event": "device.reply",
+            "id": f"msg_{uuid.uuid4().hex[:12]}",
+            "instance_id": self.instance_id,
+            "device_id": device_id,
+            "tab_id": tab_id or "",
+            "agent": resolved_agent,
+            "text": text.strip(),
+            "ts": int(time.time() * 1000),
+        }
+        targets = [
+            ws
+            for ws, dev in list(self.ws_devices.items())
+            if dev == device_id and ws in self.subscribers
+        ]
+        delivered = 0
+        dead: list[WebSocket] = []
+        for ws in targets:
+            try:
+                await ws.send_json(payload)
+                delivered += 1
+            except (OSError, RuntimeError, WebSocketDisconnect):
+                dead.append(ws)
+        for ws in dead:
+            self.subscribers.discard(ws)
+            self.ws_devices.pop(ws, None)
+        if delivered == 0:
+            box = self.device_inbox.setdefault(device_id, [])
+            box.append(payload)
+            if len(box) > DEVICE_INBOX_LIMIT:
+                del box[:-DEVICE_INBOX_LIMIT]
+        return {
+            "delivered": delivered > 0,
+            "queued": delivered == 0,
+            "online_connections": delivered,
+            "device_id": device_id,
+            "tab_id": tab_id or "",
+            "agent": resolved_agent,
+            "message_id": payload["id"],
+        }
+
+    async def stream_device_tts(
+        self,
+        device_id: str,
+        message_id: str,
+        pcm: bytes,
+        sample_rate: int = DEFAULT_TTS_SAMPLE_RATE,
+        pace_sleep: float = TTS_PACE_SLEEP_SECS,
+    ) -> int:
+        """Stream synthesized mono 16-bit PCM frames to all online sockets of device_id."""
+        if not pcm:
+            return 0
+        targets = [
+            ws
+            for ws, dev in list(self.ws_devices.items())
+            if dev == device_id and ws in self.subscribers
+        ]
+        if not targets:
+            return 0
+        start_frame = {
+            "type": "event",
+            "event": "device.tts.start",
+            "id": message_id,
+            "instance_id": self.instance_id,
+            "device_id": device_id,
+            "sample_rate": sample_rate,
+            "channels": 1,
+            "bits": 16,
+            "total_bytes": len(pcm),
+        }
+        alive: list[WebSocket] = []
+        for ws in targets:
+            try:
+                await ws.send_json(start_frame)
+                alive.append(ws)
+            except (OSError, RuntimeError, WebSocketDisconnect):
+                self.subscribers.discard(ws)
+                self.ws_devices.pop(ws, None)
+        if not alive:
+            return 0
+
+        paced = 0
+        for offset in range(0, len(pcm), TTS_WS_CHUNK_BYTES):
+            chunk = pcm[offset : offset + TTS_WS_CHUNK_BYTES]
+            still_alive: list[WebSocket] = []
+            for ws in alive:
+                try:
+                    await ws.send_bytes(chunk)
+                    still_alive.append(ws)
+                except (OSError, RuntimeError, WebSocketDisconnect):
+                    self.subscribers.discard(ws)
+                    self.ws_devices.pop(ws, None)
+            alive = still_alive
+            if not alive:
+                return 0
+            paced += len(chunk)
+            if pace_sleep > 0 and paced >= TTS_PACE_INTERVAL_BYTES and offset + TTS_WS_CHUNK_BYTES < len(pcm):
+                paced = 0
+                await asyncio.sleep(pace_sleep)
+
+        end_frame = {
+            "type": "event",
+            "event": "device.tts.end",
+            "id": message_id,
+            "instance_id": self.instance_id,
+            "device_id": device_id,
+        }
+        delivered = 0
+        for ws in alive:
+            try:
+                await ws.send_json(end_frame)
+                delivered += 1
+            except (OSError, RuntimeError, WebSocketDisconnect):
+                self.subscribers.discard(ws)
+                self.ws_devices.pop(ws, None)
+        return delivered
+
     async def broadcast(self, payload: dict[str, Any]):
         dead: list[WebSocket] = []
         for ws in list(self.subscribers):
@@ -114,15 +327,67 @@ class InstanceSession:
                 dead.append(ws)
         for ws in dead:
             self.subscribers.discard(ws)
+            self.ws_devices.pop(ws, None)
 
 
 class GatewayHub:
-    def __init__(self, registry: McpRegistry | None = None):
+    def __init__(
+        self,
+        registry: McpRegistry | None = None,
+        tts_settings: TtsSettings | None = None,
+    ):
         self.by_id: dict[str, InstanceSession] = {}
         self.by_token: dict[str, InstanceSession] = {}
         # Keep subscribers connected even while an instance reconnects.
         self.waiting_subscribers: dict[str, set[WebSocket]] = {}
+        self.waiting_ws_devices: dict[str, dict[WebSocket, str]] = {}
+        self.waiting_device_inbox: dict[str, dict[str, list[dict[str, Any]]]] = {}
         self.registry = registry
+        self.tts_settings = tts_settings or TtsSettings.from_env()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def schedule_device_tts(
+        self, session: InstanceSession, device_id: str, message_id: str, text: str
+    ) -> bool:
+        """Kick off async TTS synthesis and stream PCM to an online device."""
+        clean = text.strip()
+        if not clean or not self.tts_settings.auto_push:
+            return False
+        if not session.has_online_device(device_id):
+            return False
+
+        async def _run() -> None:
+            req = TtsRequest(text=clean, sample_rate=DEFAULT_TTS_SAMPLE_RATE)
+            pcm = b""
+            sr = DEFAULT_TTS_SAMPLE_RATE
+            try:
+                if self.tts_settings.enabled:
+                    pcm, sr = await synthesize_pcm(self.tts_settings, req)
+                else:
+                    current = self.by_id.get(session.instance_id)
+                    if current is None:
+                        return
+                    status, payload = await self.forward(
+                        current, "POST", "/api/v1/tts", "", req.model_dump()
+                    )
+                    if status >= 400 or not isinstance(payload, dict):
+                        return
+                    audio_b64 = payload.get("audio")
+                    if not isinstance(audio_b64, str) or not audio_b64:
+                        return
+                    pcm = base64.b64decode(audio_b64)
+                    sr = int(payload.get("sample_rate") or DEFAULT_TTS_SAMPLE_RATE)
+            except Exception as exc:  # noqa: BLE001 - TTS failure must never break text delivery
+                logger.warning("Device TTS synthesis skipped for %s: %s", device_id, exc)
+                return
+            current = self.by_id.get(session.instance_id) or session
+            if pcm:
+                await current.stream_device_tts(device_id, message_id, pcm, sample_rate=sr)
+
+        task = asyncio.create_task(_run())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return True
 
     async def register(
         self, instance_id: str, token: str, websocket: WebSocket
@@ -132,8 +397,17 @@ class GatewayHub:
         carried_subs: set[WebSocket] = set(
             self.waiting_subscribers.pop(instance_id, set())
         )
+        carried_devices: dict[WebSocket, str] = dict(
+            self.waiting_ws_devices.pop(instance_id, {})
+        )
+        carried_inbox: dict[str, list[dict[str, Any]]] = dict(
+            self.waiting_device_inbox.pop(instance_id, {})
+        )
         if old is not None:
             carried_subs.update(old.subscribers)
+            carried_devices.update(old.ws_devices)
+            for dev_id, items in old.device_inbox.items():
+                carried_inbox.setdefault(dev_id, []).extend(items)
             await self.unregister(old, reason="Replaced by a newer connection")
             with suppress(OSError, RuntimeError, WebSocketDisconnect):
                 await old.websocket.close(code=4009)
@@ -142,6 +416,8 @@ class GatewayHub:
             token_hash=digest,
             websocket=websocket,
             subscribers=carried_subs,
+            ws_devices=carried_devices,
+            device_inbox=carried_inbox,
             connection_id=uuid.uuid4().hex,
         )
         self.by_id[instance_id] = session
@@ -170,6 +446,9 @@ class GatewayHub:
             self.waiting_subscribers.setdefault(session.instance_id, set()).update(
                 session.subscribers
             )
+            self.waiting_ws_devices.setdefault(session.instance_id, {}).update(
+                session.ws_devices
+            )
             await session.broadcast(
                 {
                     "type": "event",
@@ -177,6 +456,10 @@ class GatewayHub:
                     "instance_id": session.instance_id,
                 }
             )
+        if session.device_inbox:
+            target_box = self.waiting_device_inbox.setdefault(session.instance_id, {})
+            for dev_id, items in session.device_inbox.items():
+                target_box.setdefault(dev_id, []).extend(items)
 
     def resolve(self, token: str, instance_id: str | None = None) -> InstanceSession:
         if not token:
@@ -218,8 +501,8 @@ class GatewayHub:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         session.pending[req_id] = fut
-        # Wait endpoint can block up to 60s; give it headroom.
-        timeout = 75.0 if path.endswith(("/wait", "/asr")) else 20.0
+        # Wait/ASR/TTS endpoints can block up to 60s; give them headroom.
+        timeout = 75.0 if path.endswith(("/wait", "/asr", "/tts")) else 20.0
         frame: dict[str, Any] = {
             "type": "request",
             "id": req_id,
@@ -391,12 +674,15 @@ def get_token(
 
 
 def create_gateway_app(
-    settings: GatewaySettings | None = None, asr_settings: AsrSettings | None = None
+    settings: GatewaySettings | None = None,
+    asr_settings: AsrSettings | None = None,
+    tts_settings: TtsSettings | None = None,
 ) -> FastAPI:
     settings = settings or GatewaySettings.from_env()
     asr_settings = asr_settings or AsrSettings.from_env()
+    tts_settings = tts_settings or TtsSettings.from_env()
     registry = McpRegistry(settings.mcp_store)
-    hub = GatewayHub(registry)
+    hub = GatewayHub(registry, tts_settings=tts_settings)
 
     app = FastAPI(
         title="Otty Gateway",
@@ -498,6 +784,12 @@ def create_gateway_app(
 
         await websocket.accept()
         session.subscribers.add(websocket)
+        device_id = session.bind_device(
+            websocket,
+            websocket.headers.get("x-device-id")
+            or websocket.query_params.get("device_id")
+            or "",
+        )
         # Tell the local server at least one client is watching so it can push updates.
         with suppress(OSError, RuntimeError, WebSocketDisconnect):
             await session.websocket.send_json(
@@ -508,17 +800,265 @@ def create_gateway_app(
                 "type": "connected",
                 "instance_id": session.instance_id,
                 "online": True,
+                "device_id": device_id or None,
                 "tabs": session.last_tabs,
             }
         )
+        if device_id:
+            await session.flush_device_inbox(websocket, device_id)
+
+        voice_session: dict[str, Any] | None = None
+
+        async def submit_walkie_text(
+            req_id: Any,
+            target_tab_id: str,
+            target_device_id: str,
+            transcript: str,
+            append_reply_hint: bool,
+        ) -> None:
+            current = hub.by_id.get(session.instance_id)
+            if current is None:
+                await websocket.send_json(
+                    {
+                        "type": "voice.result",
+                        "id": req_id,
+                        "ok": False,
+                        "error": "Instance is offline",
+                    }
+                )
+                return
+            if not TAB_ID_RE.fullmatch(target_tab_id):
+                await websocket.send_json(
+                    {
+                        "type": "voice.result",
+                        "id": req_id,
+                        "ok": False,
+                        "error": "Invalid tab_id",
+                    }
+                )
+                return
+            outbound = (
+                format_walkie_message(transcript, target_device_id, target_tab_id)
+                if append_reply_hint
+                else transcript
+            )
+            try:
+                status, payload = await hub.forward(
+                    current,
+                    "POST",
+                    f"/api/v1/tabs/{target_tab_id}/messages",
+                    "",
+                    {"text": outbound, "delivery": "queue"},
+                )
+            except HTTPException as exc:
+                status, payload = exc.status_code, {"detail": exc.detail}
+            if status >= 400:
+                detail = (
+                    payload.get("detail")
+                    if isinstance(payload, dict) and isinstance(payload.get("detail"), str)
+                    else f"Send failed ({status})"
+                )
+                await websocket.send_json(
+                    {
+                        "type": "voice.result",
+                        "id": req_id,
+                        "ok": False,
+                        "tab_id": target_tab_id,
+                        "text": transcript,
+                        "error": detail,
+                    }
+                )
+                return
+            await websocket.send_json(
+                {
+                    "type": "voice.result",
+                    "id": req_id,
+                    "ok": True,
+                    "tab_id": target_tab_id,
+                    "text": transcript,
+                    "sent": True,
+                }
+            )
+
         try:
             while True:
-                msg = await websocket.receive_json()
+                frame = await websocket.receive()
+                if frame.get("type") == "websocket.disconnect":
+                    break
+                raw_bytes = frame.get("bytes")
+                if raw_bytes is not None:
+                    if voice_session is None:
+                        continue
+                    max_bytes = voice_session["sample_rate"] * 2 * MAX_VOICE_SECONDS
+                    if len(voice_session["pcm"]) + len(raw_bytes) > max_bytes:
+                        req_id = voice_session["id"]
+                        voice_session = None
+                        await websocket.send_json(
+                            {
+                                "type": "voice.result",
+                                "id": req_id,
+                                "ok": False,
+                                "error": f"Recording exceeds {MAX_VOICE_SECONDS}s limit",
+                            }
+                        )
+                    else:
+                        voice_session["pcm"].extend(raw_bytes)
+                    continue
+                raw_text = frame.get("text")
+                if not raw_text:
+                    continue
+                try:
+                    msg = json.loads(raw_text)
+                except ValueError:
+                    continue
                 if not isinstance(msg, dict):
                     continue
                 kind = msg.get("type")
                 if kind == "ping":
                     await websocket.send_json({"type": "pong"})
+                elif kind == "device.hello":
+                    new_dev = normalize_device_id(msg.get("device_id"))
+                    if new_dev:
+                        current = hub.by_id.get(session.instance_id) or session
+                        device_id = current.bind_device(websocket, new_dev)
+                        await websocket.send_json(
+                            {"type": "device.ack", "device_id": device_id}
+                        )
+                        await current.flush_device_inbox(websocket, device_id)
+                elif kind == "voice.start":
+                    req_id = msg.get("id")
+                    target_tab_id = str(msg.get("tab_id") or "").strip()
+                    req_dev = normalize_device_id(msg.get("device_id")) or device_id
+                    if req_dev and req_dev != device_id:
+                        current = hub.by_id.get(session.instance_id) or session
+                        device_id = current.bind_device(websocket, req_dev)
+                    sr = msg.get("sample_rate", 16000)
+                    if not isinstance(sr, int) or isinstance(sr, bool) or not 8000 <= sr <= 48000:
+                        sr = 16000
+                    voice_session = {
+                        "id": req_id,
+                        "tab_id": target_tab_id,
+                        "device_id": req_dev,
+                        "sample_rate": sr,
+                        "append_reply_hint": bool(msg.get("append_reply_hint", True)),
+                        "pcm": bytearray(),
+                    }
+                elif kind == "voice.cancel":
+                    voice_session = None
+                elif kind == "voice.end":
+                    vs = voice_session
+                    voice_session = None
+                    if vs is None:
+                        continue
+                    pcm = bytes(vs["pcm"])
+                    if len(pcm) < MIN_VOICE_PCM_BYTES or len(pcm) % 2 != 0:
+                        await websocket.send_json(
+                            {
+                                "type": "voice.result",
+                                "id": vs["id"],
+                                "ok": False,
+                                "error": "Recording too short",
+                            }
+                        )
+                        continue
+                    current = hub.by_id.get(session.instance_id)
+                    if current is None:
+                        await websocket.send_json(
+                            {
+                                "type": "voice.result",
+                                "id": vs["id"],
+                                "ok": False,
+                                "error": "Instance is offline",
+                            }
+                        )
+                        continue
+                    asr_req = AsrRequest(
+                        audio=pcm16_to_wav_b64(pcm, vs["sample_rate"]),
+                        format="wav",
+                        sample_rate=vs["sample_rate"],
+                    )
+                    transcript = ""
+                    try:
+                        if asr_settings.enabled:
+                            asr_res = await transcribe(asr_settings, asr_req)
+                            transcript = asr_res.text.strip()
+                        else:
+                            status, payload = await hub.forward(
+                                current, "POST", "/api/v1/asr", "", asr_req.model_dump()
+                            )
+                            if status >= 400:
+                                detail = (
+                                    payload.get("detail")
+                                    if isinstance(payload, dict)
+                                    and isinstance(payload.get("detail"), str)
+                                    else f"ASR failed ({status})"
+                                )
+                                raise HTTPException(status, detail)
+                            if isinstance(payload, dict):
+                                transcript = str(payload.get("text") or "").strip()
+                    except HTTPException as exc:
+                        await websocket.send_json(
+                            {
+                                "type": "voice.result",
+                                "id": vs["id"],
+                                "ok": False,
+                                "error": str(exc.detail),
+                            }
+                        )
+                        continue
+                    if not transcript:
+                        await websocket.send_json(
+                            {
+                                "type": "voice.result",
+                                "id": vs["id"],
+                                "ok": False,
+                                "error": "No speech detected",
+                            }
+                        )
+                        continue
+                    if vs["tab_id"]:
+                        await submit_walkie_text(
+                            vs["id"],
+                            vs["tab_id"],
+                            vs["device_id"],
+                            transcript,
+                            vs["append_reply_hint"],
+                        )
+                    else:
+                        await websocket.send_json(
+                            {
+                                "type": "voice.result",
+                                "id": vs["id"],
+                                "ok": True,
+                                "text": transcript,
+                                "sent": False,
+                            }
+                        )
+                elif kind == "voice.text":
+                    req_id = msg.get("id")
+                    target_tab_id = str(msg.get("tab_id") or "").strip()
+                    req_dev = normalize_device_id(msg.get("device_id")) or device_id
+                    if req_dev and req_dev != device_id:
+                        current = hub.by_id.get(session.instance_id) or session
+                        device_id = current.bind_device(websocket, req_dev)
+                    text = str(msg.get("text") or "").strip()
+                    if not text:
+                        await websocket.send_json(
+                            {
+                                "type": "voice.result",
+                                "id": req_id,
+                                "ok": False,
+                                "error": "Empty text",
+                            }
+                        )
+                        continue
+                    await submit_walkie_text(
+                        req_id,
+                        target_tab_id,
+                        req_dev,
+                        text,
+                        bool(msg.get("append_reply_hint", True)),
+                    )
                 elif kind == "request":
                     req_id = msg.get("id")
                     method = str(msg.get("method", "GET")).upper()
@@ -559,12 +1099,18 @@ def create_gateway_app(
         except WebSocketDisconnect:
             pass
         finally:
+            current = hub.by_id.get(session.instance_id) or session
+            current.subscribers.discard(websocket)
+            current.unbind_device(websocket)
             session.subscribers.discard(websocket)
+            session.unbind_device(websocket)
             if session.instance_id in hub.waiting_subscribers:
                 hub.waiting_subscribers[session.instance_id].discard(websocket)
+            if session.instance_id in hub.waiting_ws_devices:
+                hub.waiting_ws_devices[session.instance_id].pop(websocket, None)
             with suppress(OSError, RuntimeError, WebSocketDisconnect):
-                await session.websocket.send_json(
-                    {"type": "subscribers", "count": len(session.subscribers)}
+                await current.websocket.send_json(
+                    {"type": "subscribers", "count": len(current.subscribers)}
                 )
 
     @app.websocket("/ws/client")
@@ -630,6 +1176,37 @@ def create_gateway_app(
         token: Annotated[str, Depends(get_token)],
     ):
         return await handle_asr(request, token, instance_id)
+
+    async def handle_tts(request: Request, token: str, instance_id: str | None):
+        session = hub.resolve(token, instance_id)
+        try:
+            body = TtsRequest.model_validate(await request.json())
+        except ValueError as exc:
+            raise HTTPException(422, f"Invalid TTS request: {exc}") from exc
+        if tts_settings.enabled:
+            result = await synthesize(tts_settings, body)
+            return JSONResponse(content=result.model_dump())
+        status, payload = await hub.forward(
+            session, "POST", "/api/v1/tts", "", body.model_dump()
+        )
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/api/v1/tts", tags=["Voice"])
+    async def tts_by_token(
+        request: Request,
+        token: Annotated[str, Depends(get_token)],
+        x_instance_id: Annotated[str | None, Header()] = None,
+    ):
+        """Synthesize short text to 16 kHz mono 16-bit PCM using DashScope Qwen TTS."""
+        return await handle_tts(request, token, x_instance_id)
+
+    @app.post("/i/{instance_id}/api/v1/tts", tags=["Voice"])
+    async def tts_by_instance(
+        request: Request,
+        instance_id: str,
+        token: Annotated[str, Depends(get_token)],
+    ):
+        return await handle_tts(request, token, instance_id)
 
     @app.api_route("/mcp", methods=["GET", "POST", "DELETE", "OPTIONS"], tags=["MCP"])
     async def mcp_endpoint(request: Request) -> Response:

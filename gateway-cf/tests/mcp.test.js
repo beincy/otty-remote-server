@@ -270,7 +270,7 @@ test("official SDK client initializes, lists and calls tools through the group e
   await client.connect(new StreamableHTTPClientTransport(new URL("https://otty.example/mcp"), {
     requestInit: { headers: { Authorization: `Bearer ${KEY}` } }, fetch: (url, init) => worker.fetch(new Request(url, init), f.env),
   }));
-  assert.equal((await client.listTools()).tools.length, 10);
+  assert.equal((await client.listTools()).tools.length, 11);
   const result = await client.callTool({ name: "inspect_tab", arguments: { tab_id: "t_b" } });
   assert.deepEqual(result.structuredContent.screen.lines, ["inst_b"]);
   const execRes = await client.callTool({
@@ -304,4 +304,69 @@ test("protocol errors, notifications and unsupported methods", async () => {
   for (const method of ["GET", "DELETE", "PUT"]) assert.equal((await f.request({}, { method })).status, 405);
   const result = await f.rpc("tools/list", {}, { headers: { "MCP-Protocol-Version": "1900-01-01" } });
   assert.equal(result.response.status, 400);
+});
+
+test("reply_device pushes to targeted online device, streams TTS PCM, and queues for offline device", async () => {
+  const f = await fixture();
+  const samplePcm = new Uint8Array(3200);
+  samplePcm.fill(7);
+  const sampleB64 = btoa(String.fromCharCode(...samplePcm));
+  f.b.responder = (msg) => {
+    if (msg.path === "/api/v1/tts") {
+      return { audio: sampleB64, format: "pcm", sample_rate: 16000, channels: 1, bits: 16, model: "qwen-audio-3.1-tts-flash" };
+    }
+    if (msg.path === "/api/v1/tabs") return { tabs: f.b.tabs };
+    return f.b.tabs[0];
+  };
+  const pendingTasks = [];
+  f.b.hub.ctx.waitUntil = (p) => pendingTasks.push(p);
+
+  const received1 = [];
+  const received2Text = [];
+  const received2Bin = [];
+  const ws1 = { send(raw) { received1.push(typeof raw === "string" ? JSON.parse(raw) : raw); } };
+  const ws2 = {
+    send(raw) {
+      if (typeof raw === "string") received2Text.push(JSON.parse(raw));
+      else received2Bin.push(new Uint8Array(raw));
+    },
+  };
+  f.a.hub.subscribers.add(ws1);
+  f.a.hub.bindDevice(ws1, "wt_alpha");
+  f.b.hub.subscribers.add(ws2);
+  f.b.hub.bindDevice(ws2, "wt_beta");
+
+  const res = await f.rpc("tools/call", {
+    name: "reply_device",
+    arguments: { device_id: "wt_beta", tab_id: "t_b", agent: "Codex", text: "构建已完成" },
+  });
+  assert.equal(res.body.result.isError, false);
+  assert.equal(res.body.result.structuredContent.delivered, true);
+  assert.equal(res.body.result.structuredContent.tts_scheduled, true);
+  await Promise.all(pendingTasks);
+
+  assert.equal(received1.length, 0);
+  assert.equal(received2Text[0].event, "device.reply");
+  assert.equal(received2Text[0].text, "构建已完成");
+  assert.equal(received2Text[0].agent, "Codex");
+  assert.equal(received2Text[1].event, "device.tts.start");
+  assert.equal(received2Text[1].sample_rate, 16000);
+  assert.equal(received2Text[2].event, "device.tts.end");
+  const totalBin = received2Bin.reduce((sum, b) => sum + b.byteLength, 0);
+  assert.equal(totalBin, samplePcm.byteLength);
+
+  const offlineRes = await f.rpc("tools/call", {
+    name: "reply_device",
+    arguments: { device_id: "wt_sleep", tab_id: "t_a", text: "离线回复已排队" },
+  });
+  assert.equal(offlineRes.body.result.isError, false);
+  assert.equal(offlineRes.body.result.structuredContent.delivered, false);
+  assert.equal(offlineRes.body.result.structuredContent.queued, true);
+  assert.equal(offlineRes.body.result.structuredContent.tts_scheduled, false);
+
+  const lateReceived = [];
+  const wsLate = { send(raw) { lateReceived.push(JSON.parse(raw)); } };
+  f.a.hub.flushDeviceInbox(wsLate, "wt_sleep");
+  assert.equal(lateReceived.length, 1);
+  assert.equal(lateReceived[0].text, "离线回复已排队");
 });

@@ -75,6 +75,36 @@ class GroupRouter {
     return { instances, ...(errors.length ? { errors } : {}) };
   }
 
+  async replyDevice(args) {
+    const hashes = [...new Set(await Promise.all(this.group.members.map(digest)))];
+    const results = await Promise.allSettled(hashes.map(async (hash) => {
+      const stub = this.env.OTTY_HUB.get(this.env.OTTY_HUB.idFromName(hash));
+      const info = await (await stub.fetch(internalRequest("mcp-device-info", { device_id: args.device_id }))).json();
+      return info.online && info.mcp_enabled ? { stub, ...info } : null;
+    }));
+    const members = results.filter((r) => r.status === "fulfilled" && r.value).map((r) => r.value);
+    if (!members.length) throw new RouteError("No online MCP instances available in this group", 503);
+    let target = members.find((m) => m.has_device);
+    if (!target && args.tab_id) {
+      const matches = (await this.lists()).filter(
+        (r) => r.status === 200 && r.body.tabs?.some((tab) => tab.id === args.tab_id)
+      );
+      if (matches.length) target = matches[0].member;
+    }
+    if (!target) target = members[0];
+    const res = await target.stub.fetch(internalRequest("mcp-device-reply", {
+      device_id: args.device_id,
+      text: args.text,
+      tab_id: args.tab_id || "",
+      agent: args.agent || "",
+    }));
+    const body = await res.json();
+    if (res.status >= 400) {
+      throw new RouteError(typeof body?.detail === "string" ? body.detail : "Device reply failed", res.status);
+    }
+    return body;
+  }
+
   async resolve(args) {
     let member;
     if (args.tab_id) {

@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import binascii
 import os
+import struct
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -133,6 +134,29 @@ def build_payload(settings: AsrSettings, body: AsrRequest) -> dict[str, Any]:
         },
         "parameters": {"format": body.format, "sample_rate": str(body.sample_rate)},
     }
+
+
+def pcm16_to_wav_b64(pcm: bytes, sample_rate: int = 16000) -> str:
+    """Wrap raw 16-bit mono little-endian PCM into a WAV container and base64-encode it."""
+    data_size = len(pcm)
+    byte_rate = sample_rate * 2
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        1,  # mono
+        sample_rate,
+        byte_rate,
+        2,  # block align
+        16,  # bits per sample
+        b"data",
+        data_size,
+    )
+    return base64.b64encode(header + pcm).decode("ascii")
 
 
 async def transcribe(
