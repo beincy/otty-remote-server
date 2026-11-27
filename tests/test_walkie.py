@@ -1,6 +1,5 @@
 """Tests for AI Walkie-Talkie protocol on Python Gateway (WS voice stream + MCP reply_device + TTS)."""
 
-import base64
 import json
 import struct
 
@@ -9,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from gateway.app import GatewaySettings, create_gateway_app, format_walkie_message
-from gateway.asr import AsrSettings
+from gateway.asr import AsrResult, AsrSettings
 from gateway.tts import (
     TtsRequest,
     TtsSettings,
@@ -36,9 +35,10 @@ def walkie_client(tmp_path):
     settings = GatewaySettings(
         register_key=REGISTER_KEY, mcp_store=tmp_path / "walkie-mcp.json"
     )
-    # Disabled gateway-side ASR/TTS keys -> delegates to local FakeAgent
     app = create_gateway_app(
-        settings, AsrSettings(api_key=""), TtsSettings(api_key="", auto_push=True)
+        settings,
+        AsrSettings(api_key="sk-test-gateway"),
+        TtsSettings(api_key="sk-test-gateway", auto_push=True),
     )
     with TestClient(app) as client:
         yield client
@@ -52,16 +52,18 @@ def test_format_walkie_message_includes_device_and_tab():
     assert 'tab_id="t_codex1"' in msg
 
 
-def test_ws_streaming_voice_reuses_asr_and_sends_with_reply_hint(walkie_client):
+def test_ws_streaming_voice_reuses_asr_and_sends_with_reply_hint(walkie_client, monkeypatch):
     received_messages: list[dict] = []
+
+    async def fake_transcribe(settings, body, client=None):
+        assert body.format == "wav"
+        assert body.sample_rate == 16000
+        return AsrResult(text="帮我运行单元测试", model=settings.model)
+
+    monkeypatch.setattr("gateway.app.transcribe", fake_transcribe)
 
     def responder(msg: dict):
         path = msg.get("path", "")
-        if path == "/api/v1/asr":
-            body = msg.get("body") or {}
-            assert body.get("format") == "wav"
-            assert body.get("sample_rate") == 16000
-            return 200, {"text": "帮我运行单元测试", "model": "mock-asr"}
         if path == "/api/v1/tabs/t_a1/messages":
             received_messages.append(msg.get("body") or {})
             return 200, {"tab_id": "t_a1", "pane_id": "p_a1", "receipt": {"queued": True}}
@@ -117,85 +119,97 @@ def test_ws_streaming_voice_reuses_asr_and_sends_with_reply_hint(walkie_client):
         agent.close()
 
 
-def test_mcp_reply_device_routes_to_specific_device_and_queues_when_offline(walkie_client):
-    agent = FakeAgent(
-        walkie_client,
-        TOKEN_A,
-        "inst_a",
-        [{"id": "t_a1", "pane_id": "p_a1", "title": "Claude Code", "agent": "claude"}],
+def test_mcp_reply_device_routes_to_specific_device_and_queues_when_offline(
+    tmp_path,
+):
+    settings = GatewaySettings(
+        register_key=REGISTER_KEY, mcp_store=tmp_path / "walkie-no-tts.json"
     )
-    try:
-        agent.configure(walkie_client, {KEY: group(members=(TOKEN_A,), permissions=ALL)})
-        with (
-            walkie_client.websocket_connect(
-                f"/ws/client?token={TOKEN_A}&device_id=wt_dev_1"
-            ) as ws1,
-            walkie_client.websocket_connect(
-                f"/ws/client?token={TOKEN_A}&device_id=wt_dev_2"
-            ) as ws2,
-        ):
-            assert ws1.receive_json()["device_id"] == "wt_dev_1"
-            assert ws2.receive_json()["device_id"] == "wt_dev_2"
+    app = create_gateway_app(
+        settings, AsrSettings(api_key=""), TtsSettings(api_key="")
+    )
+    with TestClient(app) as walkie_client:
+        agent = FakeAgent(
+            walkie_client,
+            TOKEN_A,
+            "inst_a",
+            [{"id": "t_a1", "pane_id": "p_a1", "title": "Claude Code", "agent": "claude"}],
+        )
+        try:
+            agent.configure(
+                walkie_client, {KEY: group(members=(TOKEN_A,), permissions=ALL)}
+            )
+            with (
+                walkie_client.websocket_connect(
+                    f"/ws/client?token={TOKEN_A}&device_id=wt_dev_1"
+                ) as ws1,
+                walkie_client.websocket_connect(
+                    f"/ws/client?token={TOKEN_A}&device_id=wt_dev_2"
+                ) as ws2,
+            ):
+                assert ws1.receive_json()["device_id"] == "wt_dev_1"
+                assert ws2.receive_json()["device_id"] == "wt_dev_2"
 
-            # Push reply only to wt_dev_1
-            res = mcp_call(
+                # Push reply only to wt_dev_1 (no gateway TTS key -> tts_scheduled is False)
+                res = mcp_call(
+                    walkie_client,
+                    "tools/call",
+                    {
+                        "name": "reply_device",
+                        "arguments": {
+                            "device_id": "wt_dev_1",
+                            "tab_id": "t_a1",
+                            "agent": "Claude",
+                            "text": "单元测试全部通过，共 42 项。",
+                        },
+                    },
+                )
+                assert res["result"]["isError"] is False
+                sc = res["result"]["structuredContent"]
+                assert sc["delivered"] is True
+                assert sc["queued"] is False
+                assert sc["online_connections"] == 1
+                assert sc["tts_scheduled"] is False
+
+                pushed = ws1.receive_json()
+                assert pushed["type"] == "event"
+                assert pushed["event"] == "device.reply"
+                assert pushed["device_id"] == "wt_dev_1"
+                assert pushed["tab_id"] == "t_a1"
+                assert pushed["agent"] == "Claude"
+                assert pushed["text"] == "单元测试全部通过，共 42 项。"
+
+                # Confirm ws2 did NOT receive wt_dev_1's message by sending ping -> next frame must be pong
+                ws2.send_json({"type": "ping"})
+                assert ws2.receive_json() == {"type": "pong"}
+
+            # Now wt_dev_offline is disconnected -> reply gets queued and flushed on connect
+            queued_res = mcp_call(
                 walkie_client,
                 "tools/call",
                 {
                     "name": "reply_device",
                     "arguments": {
-                        "device_id": "wt_dev_1",
+                        "device_id": "wt_dev_offline",
                         "tab_id": "t_a1",
-                        "agent": "Claude",
-                        "text": "单元测试全部通过，共 42 项。",
+                        "text": "离线期间编译已完成。",
                     },
                 },
             )
-            assert res["result"]["isError"] is False
-            sc = res["result"]["structuredContent"]
-            assert sc["delivered"] is True
-            assert sc["queued"] is False
-            assert sc["online_connections"] == 1
+            assert queued_res["result"]["isError"] is False
+            assert queued_res["result"]["structuredContent"]["delivered"] is False
+            assert queued_res["result"]["structuredContent"]["queued"] is True
 
-            pushed = ws1.receive_json()
-            assert pushed["type"] == "event"
-            assert pushed["event"] == "device.reply"
-            assert pushed["device_id"] == "wt_dev_1"
-            assert pushed["tab_id"] == "t_a1"
-            assert pushed["agent"] == "Claude"
-            assert pushed["text"] == "单元测试全部通过，共 42 项。"
-
-            # Confirm ws2 did NOT receive wt_dev_1's message by sending ping -> next frame must be pong
-            ws2.send_json({"type": "ping"})
-            assert ws2.receive_json() == {"type": "pong"}
-
-        # Now wt_dev_offline is disconnected -> reply gets queued and flushed on connect
-        queued_res = mcp_call(
-            walkie_client,
-            "tools/call",
-            {
-                "name": "reply_device",
-                "arguments": {
-                    "device_id": "wt_dev_offline",
-                    "tab_id": "t_a1",
-                    "text": "离线期间编译已完成。",
-                },
-            },
-        )
-        assert queued_res["result"]["isError"] is False
-        assert queued_res["result"]["structuredContent"]["delivered"] is False
-        assert queued_res["result"]["structuredContent"]["queued"] is True
-
-        with walkie_client.websocket_connect(
-            f"/ws/client?token={TOKEN_A}&device_id=wt_dev_offline"
-        ) as ws_off:
-            assert ws_off.receive_json()["type"] == "connected"
-            flushed = ws_off.receive_json()
-            assert flushed["event"] == "device.reply"
-            assert flushed["device_id"] == "wt_dev_offline"
-            assert flushed["text"] == "离线期间编译已完成。"
-    finally:
-        agent.close()
+            with walkie_client.websocket_connect(
+                f"/ws/client?token={TOKEN_A}&device_id=wt_dev_offline"
+            ) as ws_off:
+                assert ws_off.receive_json()["type"] == "connected"
+                flushed = ws_off.receive_json()
+                assert flushed["event"] == "device.reply"
+                assert flushed["device_id"] == "wt_dev_offline"
+                assert flushed["text"] == "离线期间编译已完成。"
+        finally:
+            agent.close()
 
 
 def test_reply_device_requires_control_permission(walkie_client):
@@ -288,28 +302,20 @@ async def test_tts_dashscope_url_synthesis():
     assert len(pcm) == 320 * 2
 
 
-def test_reply_device_pushes_text_then_streams_tts_pcm(walkie_client):
+def test_reply_device_pushes_text_then_streams_tts_pcm(walkie_client, monkeypatch):
     sample_pcm = b"\x01\x02" * 1600  # 3200 bytes = 0.1s @ 16kHz
 
-    def responder(msg: dict):
-        if msg.get("path") == "/api/v1/tts":
-            assert (msg.get("body") or {}).get("text") == "全部测试已通过"
-            return 200, {
-                "audio": base64.b64encode(sample_pcm).decode("ascii"),
-                "format": "pcm",
-                "sample_rate": 16000,
-                "channels": 1,
-                "bits": 16,
-                "model": "qwen-audio-3.1-tts-flash",
-            }
-        return None
+    async def fake_synthesize_pcm(settings, body, client=None):
+        assert body.text == "全部测试已通过"
+        return sample_pcm, 16000
+
+    monkeypatch.setattr("gateway.app.synthesize_pcm", fake_synthesize_pcm)
 
     agent = FakeAgent(
         walkie_client,
         TOKEN_A,
         "inst_a",
         [{"id": "t_a1", "pane_id": "p_a1", "title": "Codex", "agent": "codex"}],
-        responder=responder,
     )
     try:
         agent.configure(walkie_client, {KEY: group(members=(TOKEN_A,), permissions=ALL)})

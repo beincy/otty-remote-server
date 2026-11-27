@@ -18,7 +18,7 @@ services:
       OTTY_MCP_ALLOWED_ORIGINS: "${OTTY_MCP_ALLOWED_ORIGINS:-}"
       # MCP 组路由 / 订阅 / 写回执的持久化文件（重启后仍保留，对应 CF 版 DO SQLite）
       OTTY_GATEWAY_MCP_STORE: "${OTTY_GATEWAY_MCP_STORE:-/data/gateway-mcp.json}"
-      # 语音输入 / 播报（按住说话 + 对讲机 TTS）：阿里云百炼 API Key，留空则转发给本地 Otty Server
+      # 语音输入 / 播报（按住说话 + 对讲机 TTS）：阿里云百炼 API Key，未配置则不可用
       DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-}"
       OTTY_ASR_MODEL: "${OTTY_ASR_MODEL:-qwen-audio-3.1-asr-flash}"
       OTTY_ASR_ENDPOINT: "${OTTY_ASR_ENDPOINT:-https://llm-6b7p48qstpbrqpqn.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation}"

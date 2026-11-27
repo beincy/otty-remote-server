@@ -632,32 +632,22 @@ export class OttyInstanceHub {
 
   scheduleDeviceTts(deviceId, messageId, text) {
     const clean = String(text || "").trim();
-    if (!clean || !isTtsAutoEnabled(this.env) || !this.hasOnlineDevice(deviceId)) return false;
+    if (
+      !clean ||
+      !isTtsAutoEnabled(this.env) ||
+      !(this.env.DASHSCOPE_API_KEY || "").trim() ||
+      !this.hasOnlineDevice(deviceId)
+    ) {
+      return false;
+    }
     const task = (async () => {
       try {
-        let pcm = null;
-        let sr = DEFAULT_TTS_SAMPLE_RATE;
-        if ((this.env.DASHSCOPE_API_KEY || "").trim()) {
-          const res = await synthesizePcmWithDashScope(this.env, {
-            text: clean,
-            sample_rate: DEFAULT_TTS_SAMPLE_RATE,
-          });
-          if (res.status === 200 && res.pcm) {
-            pcm = res.pcm;
-            sr = res.sampleRate;
-          }
-        } else {
-          const res = await this.forwardToAgent("POST", "/api/v1/tts", "", {
-            text: clean,
-            sample_rate: DEFAULT_TTS_SAMPLE_RATE,
-          });
-          if (res.status < 400 && typeof res.body?.audio === "string" && res.body.audio) {
-            pcm = base64ToBytes(res.body.audio);
-            sr = Number(res.body.sample_rate || DEFAULT_TTS_SAMPLE_RATE);
-          }
-        }
-        if (pcm && pcm.byteLength) {
-          await this.streamDeviceTts(deviceId, messageId, pcm, sr);
+        const res = await synthesizePcmWithDashScope(this.env, {
+          text: clean,
+          sample_rate: DEFAULT_TTS_SAMPLE_RATE,
+        });
+        if (res.status === 200 && res.pcm && res.pcm.byteLength) {
+          await this.streamDeviceTts(deviceId, messageId, res.pcm, res.sampleRate);
         }
       } catch {
         // TTS failure must never break text reply delivery.
@@ -697,8 +687,7 @@ export class OttyInstanceHub {
       });
     }
     const reqId = crypto.randomUUID().replace(/-/g, "");
-    const timeoutMs =
-      path.endsWith("/wait") || path.endsWith("/asr") || path.endsWith("/tts") ? 75000 : 20000;
+    const timeoutMs = path.endsWith("/wait") ? 75000 : 20000;
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -1022,12 +1011,18 @@ export class OttyInstanceHub {
             format: "wav",
             sample_rate: vs.sampleRate,
           };
-          let asrRes;
-          if ((this.env.DASHSCOPE_API_KEY || "").trim()) {
-            asrRes = await transcribeWithDashScope(this.env, asrBody);
-          } else {
-            asrRes = await this.forwardToAgent("POST", "/api/v1/asr", "", asrBody);
+          if (!(this.env.DASHSCOPE_API_KEY || "").trim()) {
+            server.send(
+              JSON.stringify({
+                type: "voice.result",
+                id: vs.id,
+                ok: false,
+                error: "Voice input is not configured (set DASHSCOPE_API_KEY)",
+              })
+            );
+            return;
           }
+          const asrRes = await transcribeWithDashScope(this.env, asrBody);
           if (asrRes.status >= 400) {
             server.send(
               JSON.stringify({
@@ -1261,8 +1256,7 @@ export class OttyInstanceHub {
 
       const apiPath = request.headers.get("X-Otty-Api-Path") || "/api/v1/tabs";
 
-      // 语音识别：Token 已通过上方在线实例校验，Gateway 配置了密钥则直接识别，
-      // 否则转发给本地 Otty Server（使用本地环境变量里的密钥）。
+      // 语音识别与合成统一由 Gateway 处理，未配置 DASHSCOPE_API_KEY 直接返回 503。
       if (apiPath === "/api/v1/asr") {
         if (request.method !== "POST") {
           return jsonResponse({ detail: "Method Not Allowed" }, 405, cors);
@@ -1271,10 +1265,15 @@ export class OttyInstanceHub {
         if (invalid) {
           return jsonResponse({ detail: invalid }, 422, cors);
         }
-        if ((this.env.DASHSCOPE_API_KEY || "").trim()) {
-          const { status, body: asrBody } = await transcribeWithDashScope(this.env, body);
-          return jsonResponse(asrBody, status, cors);
+        if (!(this.env.DASHSCOPE_API_KEY || "").trim()) {
+          return jsonResponse(
+            { detail: "Voice input is not configured (set DASHSCOPE_API_KEY)" },
+            503,
+            cors
+          );
         }
+        const { status, body: asrBody } = await transcribeWithDashScope(this.env, body);
+        return jsonResponse(asrBody, status, cors);
       }
 
       if (apiPath === "/api/v1/tts") {
@@ -1285,24 +1284,29 @@ export class OttyInstanceHub {
         if (invalid) {
           return jsonResponse({ detail: invalid }, 422, cors);
         }
-        if ((this.env.DASHSCOPE_API_KEY || "").trim()) {
-          const res = await synthesizePcmWithDashScope(this.env, body);
-          if (res.status !== 200) {
-            return jsonResponse({ detail: res.error }, res.status, cors);
-          }
+        if (!(this.env.DASHSCOPE_API_KEY || "").trim()) {
           return jsonResponse(
-            {
-              audio: bytesToBase64(res.pcm),
-              format: "pcm",
-              sample_rate: res.sampleRate,
-              channels: 1,
-              bits: 16,
-              model: res.model,
-            },
-            200,
+            { detail: "TTS is not configured (set DASHSCOPE_API_KEY)" },
+            503,
             cors
           );
         }
+        const res = await synthesizePcmWithDashScope(this.env, body);
+        if (res.status !== 200) {
+          return jsonResponse({ detail: res.error }, res.status, cors);
+        }
+        return jsonResponse(
+          {
+            audio: bytesToBase64(res.pcm),
+            format: "pcm",
+            sample_rate: res.sampleRate,
+            channels: 1,
+            bits: 16,
+            model: res.model,
+          },
+          200,
+          cors
+        );
       }
 
       const query = url.search ? url.search.slice(1) : "";
@@ -1458,34 +1462,22 @@ export default {
           return jsonResponse({ detail: invalid }, 422, cors);
         }
 
-        // 3. 若 Worker 配置了 DASHSCOPE_API_KEY，直接请求百炼 ASR
-        if ((env.DASHSCOPE_API_KEY || "").trim()) {
-          const { status, body: asrBody } = await transcribeWithDashScope(
-            env,
-            body
-          );
-          return jsonResponse(asrBody, status, cors);
-        }
-
-        // 4. 否则转发给本地 Otty Server 识别
-        const forwardRes = await env.OTTY_HUB.get(id).fetch(
-          new Request(request.url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
-          })
-        );
-        if (forwardRes.status === 404) {
+        // 3. 若 Worker 配置了 DASHSCOPE_API_KEY，直接请求百炼 ASR；否则直接返回 503
+        if (!(env.DASHSCOPE_API_KEY || "").trim()) {
           return jsonResponse(
             {
               detail:
-                "未配置 DASHSCOPE_API_KEY：请在 Cloudflare Worker 后台 Variables and Secrets 中配置 DASHSCOPE_API_KEY",
+                "Voice input is not configured (set DASHSCOPE_API_KEY)",
             },
             503,
             cors
           );
         }
-        return forwardRes;
+        const { status, body: asrBody } = await transcribeWithDashScope(
+          env,
+          body
+        );
+        return jsonResponse(asrBody, status, cors);
       }
 
       return env.OTTY_HUB.get(id).fetch(

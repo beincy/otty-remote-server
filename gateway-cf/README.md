@@ -43,7 +43,7 @@ PWA 输入栏左侧的 🎤 按钮切换为「按住 说话」，松手后录音
 | `OTTY_ASR_MODEL` | 可选，默认 `qwen-audio-3.1-asr-flash` |
 | `OTTY_ASR_ENDPOINT` | 可选，默认 `https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation`，也可填 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/...` |
 
-Worker 未配置 `DASHSCOPE_API_KEY` 时，请求会转发给本地 Otty Server，由本地 `.env` 中的同名变量完成识别。
+Worker 未配置 `DASHSCOPE_API_KEY` 时，语音识别（ASR）和语音合成（TTS）功能不可用（返回 503）。
 
 ## MCP：多实例组路由
 

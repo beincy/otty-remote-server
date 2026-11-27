@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import logging
@@ -349,34 +348,17 @@ class GatewayHub:
     def schedule_device_tts(
         self, session: InstanceSession, device_id: str, message_id: str, text: str
     ) -> bool:
-        """Kick off async TTS synthesis and stream PCM to an online device."""
+        """Kick off async TTS synthesis on the gateway and stream PCM to an online device."""
         clean = text.strip()
-        if not clean or not self.tts_settings.auto_push:
+        if not clean or not self.tts_settings.enabled:
             return False
         if not session.has_online_device(device_id):
             return False
 
         async def _run() -> None:
             req = TtsRequest(text=clean, sample_rate=DEFAULT_TTS_SAMPLE_RATE)
-            pcm = b""
-            sr = DEFAULT_TTS_SAMPLE_RATE
             try:
-                if self.tts_settings.enabled:
-                    pcm, sr = await synthesize_pcm(self.tts_settings, req)
-                else:
-                    current = self.by_id.get(session.instance_id)
-                    if current is None:
-                        return
-                    status, payload = await self.forward(
-                        current, "POST", "/api/v1/tts", "", req.model_dump()
-                    )
-                    if status >= 400 or not isinstance(payload, dict):
-                        return
-                    audio_b64 = payload.get("audio")
-                    if not isinstance(audio_b64, str) or not audio_b64:
-                        return
-                    pcm = base64.b64decode(audio_b64)
-                    sr = int(payload.get("sample_rate") or DEFAULT_TTS_SAMPLE_RATE)
+                pcm, sr = await synthesize_pcm(self.tts_settings, req)
             except Exception as exc:  # noqa: BLE001 - TTS failure must never break text delivery
                 logger.warning("Device TTS synthesis skipped for %s: %s", device_id, exc)
                 return
@@ -501,8 +483,8 @@ class GatewayHub:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         session.pending[req_id] = fut
-        # Wait/ASR/TTS endpoints can block up to 60s; give them headroom.
-        timeout = 75.0 if path.endswith(("/wait", "/asr", "/tts")) else 20.0
+        # Wait endpoint can block up to 60s; give it headroom.
+        timeout = 75.0 if path.endswith("/wait") else 20.0
         frame: dict[str, Any] = {
             "type": "request",
             "id": req_id,
@@ -979,23 +961,8 @@ def create_gateway_app(
                     )
                     transcript = ""
                     try:
-                        if asr_settings.enabled:
-                            asr_res = await transcribe(asr_settings, asr_req)
-                            transcript = asr_res.text.strip()
-                        else:
-                            status, payload = await hub.forward(
-                                current, "POST", "/api/v1/asr", "", asr_req.model_dump()
-                            )
-                            if status >= 400:
-                                detail = (
-                                    payload.get("detail")
-                                    if isinstance(payload, dict)
-                                    and isinstance(payload.get("detail"), str)
-                                    else f"ASR failed ({status})"
-                                )
-                                raise HTTPException(status, detail)
-                            if isinstance(payload, dict):
-                                transcript = str(payload.get("text") or "").strip()
+                        asr_res = await transcribe(asr_settings, asr_req)
+                        transcript = asr_res.text.strip()
                     except HTTPException as exc:
                         await websocket.send_json(
                             {
@@ -1146,19 +1113,13 @@ def create_gateway_app(
 
     async def handle_asr(request: Request, token: str, instance_id: str | None):
         # Auth first: the bearer token must belong to an online instance.
-        session = hub.resolve(token, instance_id)
+        hub.resolve(token, instance_id)
         try:
             body = AsrRequest.model_validate(await request.json())
         except ValueError as exc:
             raise HTTPException(422, f"Invalid ASR request: {exc}") from exc
-        if asr_settings.enabled:
-            result = await transcribe(asr_settings, body)
-            return JSONResponse(content=result.model_dump())
-        # No key on the gateway: let the local server transcribe with its own key.
-        status, payload = await hub.forward(
-            session, "POST", "/api/v1/asr", "", body.model_dump()
-        )
-        return JSONResponse(status_code=status, content=payload)
+        result = await transcribe(asr_settings, body)
+        return JSONResponse(content=result.model_dump())
 
     @app.post("/api/v1/asr", tags=["Voice"])
     async def asr_by_token(
@@ -1178,18 +1139,13 @@ def create_gateway_app(
         return await handle_asr(request, token, instance_id)
 
     async def handle_tts(request: Request, token: str, instance_id: str | None):
-        session = hub.resolve(token, instance_id)
+        hub.resolve(token, instance_id)
         try:
             body = TtsRequest.model_validate(await request.json())
         except ValueError as exc:
             raise HTTPException(422, f"Invalid TTS request: {exc}") from exc
-        if tts_settings.enabled:
-            result = await synthesize(tts_settings, body)
-            return JSONResponse(content=result.model_dump())
-        status, payload = await hub.forward(
-            session, "POST", "/api/v1/tts", "", body.model_dump()
-        )
-        return JSONResponse(status_code=status, content=payload)
+        result = await synthesize(tts_settings, body)
+        return JSONResponse(content=result.model_dump())
 
     @app.post("/api/v1/tts", tags=["Voice"])
     async def tts_by_token(

@@ -44,6 +44,6 @@ OTTY_TTS_ENDPOINT = "https://llm-6b7p48qstpbrqpqn.cn-beijing.maas.aliyuncs.com/a
 OTTY_TTS_VOICE = "Cherry"
 OTTY_TTS_LANGUAGE = "Auto"
 
-# 语音输入密钥请勿写在这里！在 Cloudflare 后台 Settings → Variables and Secrets
+# 语音输入/播报密钥请勿写在这里！在 Cloudflare 后台 Settings → Variables and Secrets
 # 添加 Secret：DASHSCOPE_API_KEY，或执行：npx wrangler secret put DASHSCOPE_API_KEY
-# 未配置 DASHSCOPE_API_KEY 时，/api/v1/asr 会转发给本地 Otty Server，由本地 .env 中的密钥识别。
+# 未配置 DASHSCOPE_API_KEY 时，ASR / TTS 功能不可用（返回 503）。

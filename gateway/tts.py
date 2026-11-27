@@ -5,8 +5,7 @@ multimodal-generation endpoint and ``DASHSCOPE_API_KEY`` as ``gateway/asr.py``.
 
 Environment variables:
 
-- ``DASHSCOPE_API_KEY`` (required to synthesize on the gateway; falls back to
-  local Otty Server ``POST /api/v1/tts`` when unset)
+- ``DASHSCOPE_API_KEY`` (required to enable TTS on the gateway)
 - ``OTTY_TTS_ENABLED`` (default ``1``; set ``0`` to disable auto TTS push)
 - ``OTTY_TTS_MODEL`` (default ``qwen-audio-3.1-tts-flash``)
 - ``OTTY_TTS_ENDPOINT`` (defaults to ``OTTY_ASR_ENDPOINT`` or DashScope Beijing

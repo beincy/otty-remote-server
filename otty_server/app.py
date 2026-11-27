@@ -13,9 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
-from gateway.asr import AsrRequest, AsrResult, AsrSettings, transcribe
 from gateway.pwa import mount_pwa
-from gateway.tts import TtsRequest, TtsResult, TtsSettings, synthesize
 
 from .cli import EXIT_TIMEOUT, OttyCLI, OttyError
 from .push import PushManager, PushStatusOut, PushSubscriptionIn, PushUnsubscribeIn
@@ -298,14 +296,10 @@ TabId = Annotated[str, APIPath(pattern=r"^t_[A-Za-z0-9_-]+$")]
 def create_app(
     settings: Settings | None = None,
     cli: OttyCLI | None = None,
-    asr_settings: AsrSettings | None = None,
     push_manager: PushManager | None = None,
-    tts_settings: TtsSettings | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     cli = cli or OttyCLI()
-    asr_settings = asr_settings or AsrSettings.from_env()
-    tts_settings = tts_settings or TtsSettings.from_env()
     push_manager = push_manager or PushManager()
     screens = Screens(cli)
     # tab_id -> command, for tabs this server launched whose agent hooks have not
@@ -708,16 +702,6 @@ def create_app(
             placement=body.placement,
             result=data if isinstance(data, dict) else None,
         )
-
-    @api.post("/api/v1/asr", response_model=AsrResult, tags=["Voice"])
-    async def speech_to_text(body: AsrRequest):
-        """Hold-to-talk voice input: transcribe a short recording to text."""
-        return await transcribe(asr_settings, body)
-
-    @api.post("/api/v1/tts", response_model=TtsResult, tags=["Voice"])
-    async def text_to_speech(body: TtsRequest):
-        """Synthesize a short text reply to 16 kHz mono 16-bit PCM."""
-        return await synthesize(tts_settings, body)
 
     @api.get("/api/v1/push/status", response_model=PushStatusOut, tags=["Push"])
     async def push_status():

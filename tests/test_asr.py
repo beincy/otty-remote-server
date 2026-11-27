@@ -16,8 +16,8 @@ ASR_ON = AsrSettings(api_key="sk-test-key", endpoint="https://asr.example.com/ge
 ASR_OFF = AsrSettings(api_key="")
 
 
-def local_app(asr=ASR_OFF):
-    return create_app(Settings(token=TOKEN, host_pane_id="p_host"), FakeCLI(), asr)
+def local_app():
+    return create_app(Settings(token=TOKEN, host_pane_id="p_host"), FakeCLI())
 
 
 def test_extract_text_shapes():
@@ -60,28 +60,10 @@ def test_transcribe_sends_dashscope_payload():
     assert "data:audio/wav;base64," in seen["body"]
 
 
-def test_local_asr_requires_token():
-    with TestClient(local_app(ASR_ON)) as client:
-        assert client.post("/api/v1/asr", json={"audio": AUDIO}).status_code == 401
-
-
-def test_local_asr_not_configured():
-    with TestClient(local_app(ASR_OFF)) as client:
-        res = client.post("/api/v1/asr", json={"audio": AUDIO}, headers=AUTH)
-    assert res.status_code == 503
-
-
-def test_local_asr_success(monkeypatch):
-    async def fake_transcribe(settings, body, client=None):
-        from gateway.asr import AsrResult
-
-        return AsrResult(text="hello", model=settings.model)
-
-    monkeypatch.setattr("otty_server.app.transcribe", fake_transcribe)
-    with TestClient(local_app(ASR_ON)) as client:
-        res = client.post("/api/v1/asr", json={"audio": AUDIO}, headers=AUTH)
-    assert res.status_code == 200
-    assert res.json()["text"] == "hello"
+def test_local_server_does_not_expose_asr_or_tts():
+    with TestClient(local_app()) as client:
+        assert client.post("/api/v1/asr", json={"audio": AUDIO}, headers=AUTH).status_code == 404
+        assert client.post("/api/v1/tts", json={"text": "hi"}, headers=AUTH).status_code == 404
 
 
 def test_gateway_asr_requires_online_instance_token():
@@ -100,21 +82,14 @@ def test_gateway_asr_uses_gateway_key(monkeypatch):
 
     monkeypatch.setattr("gateway.app.transcribe", fake_transcribe)
     gw = create_gateway_app(GatewaySettings(register_key=REGISTER_KEY), ASR_ON)
-    with TestClient(gw) as client, connected_tunnel(client, local_app(ASR_OFF)):
+    with TestClient(gw) as client, connected_tunnel(client, local_app()):
         res = client.post("/api/v1/asr", json={"audio": AUDIO}, headers=AUTH)
     assert res.status_code == 200
     assert res.json()["text"] == "from-gateway"
 
 
-def test_gateway_asr_falls_back_to_local_server(monkeypatch):
-    async def fake_transcribe(settings, body, client=None):
-        from gateway.asr import AsrResult
-
-        return AsrResult(text="from-local", model=settings.model)
-
-    monkeypatch.setattr("otty_server.app.transcribe", fake_transcribe)
+def test_gateway_asr_returns_503_without_gateway_key():
     gw = create_gateway_app(GatewaySettings(register_key=REGISTER_KEY), ASR_OFF)
-    with TestClient(gw) as client, connected_tunnel(client, local_app(ASR_ON)):
+    with TestClient(gw) as client, connected_tunnel(client, local_app()):
         res = client.post("/api/v1/asr", json={"audio": AUDIO}, headers=AUTH)
-    assert res.status_code == 200
-    assert res.json()["text"] == "from-local"
+    assert res.status_code == 503

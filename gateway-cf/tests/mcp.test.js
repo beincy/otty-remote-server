@@ -310,63 +310,94 @@ test("reply_device pushes to targeted online device, streams TTS PCM, and queues
   const f = await fixture();
   const samplePcm = new Uint8Array(3200);
   samplePcm.fill(7);
-  const sampleB64 = btoa(String.fromCharCode(...samplePcm));
-  f.b.responder = (msg) => {
-    if (msg.path === "/api/v1/tts") {
-      return { audio: sampleB64, format: "pcm", sample_rate: 16000, channels: 1, bits: 16, model: "qwen-audio-3.1-tts-flash" };
-    }
-    if (msg.path === "/api/v1/tabs") return { tabs: f.b.tabs };
-    return f.b.tabs[0];
-  };
+  // Build minimal 16 kHz mono WAV so DashScope TTS parser runs end-to-end.
+  const wav = new Uint8Array(44 + samplePcm.byteLength);
+  const view = new DataView(wav.buffer);
+  for (const [o, s] of [[0, "RIFF"], [8, "WAVE"], [12, "fmt "], [36, "data"]]) {
+    for (let i = 0; i < 4; i++) wav[o + i] = s.charCodeAt(i);
+  }
+  view.setUint32(4, 36 + samplePcm.byteLength, true);
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 16000, true);
+  view.setUint32(28, 32000, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  view.setUint32(40, samplePcm.byteLength, true);
+  wav.set(samplePcm, 44);
+  const wavB64 = btoa(String.fromCharCode(...wav));
+
+  f.env.DASHSCOPE_API_KEY = "sk-test-cf-tts";
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ output: { audio: { data: wavB64 } } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+
   const pendingTasks = [];
   f.b.hub.ctx.waitUntil = (p) => pendingTasks.push(p);
 
-  const received1 = [];
-  const received2Text = [];
-  const received2Bin = [];
-  const ws1 = { send(raw) { received1.push(typeof raw === "string" ? JSON.parse(raw) : raw); } };
-  const ws2 = {
-    send(raw) {
-      if (typeof raw === "string") received2Text.push(JSON.parse(raw));
-      else received2Bin.push(new Uint8Array(raw));
-    },
-  };
-  f.a.hub.subscribers.add(ws1);
-  f.a.hub.bindDevice(ws1, "wt_alpha");
-  f.b.hub.subscribers.add(ws2);
-  f.b.hub.bindDevice(ws2, "wt_beta");
+  try {
+    const received1 = [];
+    const received2Text = [];
+    const received2Bin = [];
+    const ws1 = { send(raw) { received1.push(typeof raw === "string" ? JSON.parse(raw) : raw); } };
+    const ws2 = {
+      send(raw) {
+        if (typeof raw === "string") received2Text.push(JSON.parse(raw));
+        else received2Bin.push(new Uint8Array(raw));
+      },
+    };
+    f.a.hub.subscribers.add(ws1);
+    f.a.hub.bindDevice(ws1, "wt_alpha");
+    f.b.hub.subscribers.add(ws2);
+    f.b.hub.bindDevice(ws2, "wt_beta");
 
-  const res = await f.rpc("tools/call", {
-    name: "reply_device",
-    arguments: { device_id: "wt_beta", tab_id: "t_b", agent: "Codex", text: "构建已完成" },
-  });
-  assert.equal(res.body.result.isError, false);
-  assert.equal(res.body.result.structuredContent.delivered, true);
-  assert.equal(res.body.result.structuredContent.tts_scheduled, true);
-  await Promise.all(pendingTasks);
+    const res = await f.rpc("tools/call", {
+      name: "reply_device",
+      arguments: { device_id: "wt_beta", tab_id: "t_b", agent: "Codex", text: "构建已完成" },
+    });
+    assert.equal(res.body.result.isError, false);
+    assert.equal(res.body.result.structuredContent.delivered, true);
+    assert.equal(res.body.result.structuredContent.tts_scheduled, true);
+    await Promise.all(pendingTasks);
 
-  assert.equal(received1.length, 0);
-  assert.equal(received2Text[0].event, "device.reply");
-  assert.equal(received2Text[0].text, "构建已完成");
-  assert.equal(received2Text[0].agent, "Codex");
-  assert.equal(received2Text[1].event, "device.tts.start");
-  assert.equal(received2Text[1].sample_rate, 16000);
-  assert.equal(received2Text[2].event, "device.tts.end");
-  const totalBin = received2Bin.reduce((sum, b) => sum + b.byteLength, 0);
-  assert.equal(totalBin, samplePcm.byteLength);
+    assert.equal(received1.length, 0);
+    assert.equal(received2Text[0].event, "device.reply");
+    assert.equal(received2Text[0].text, "构建已完成");
+    assert.equal(received2Text[0].agent, "Codex");
+    assert.equal(received2Text[1].event, "device.tts.start");
+    assert.equal(received2Text[1].sample_rate, 16000);
+    assert.equal(received2Text[2].event, "device.tts.end");
+    const totalBin = received2Bin.reduce((sum, b) => sum + b.byteLength, 0);
+    assert.equal(totalBin, samplePcm.byteLength);
 
-  const offlineRes = await f.rpc("tools/call", {
-    name: "reply_device",
-    arguments: { device_id: "wt_sleep", tab_id: "t_a", text: "离线回复已排队" },
-  });
-  assert.equal(offlineRes.body.result.isError, false);
-  assert.equal(offlineRes.body.result.structuredContent.delivered, false);
-  assert.equal(offlineRes.body.result.structuredContent.queued, true);
-  assert.equal(offlineRes.body.result.structuredContent.tts_scheduled, false);
+    // Without gateway API key, TTS is skipped cleanly (no fallback to local server).
+    f.env.DASHSCOPE_API_KEY = "";
+    const noKeyRes = await f.rpc("tools/call", {
+      name: "reply_device",
+      arguments: { device_id: "wt_beta", tab_id: "t_b", text: "无密钥仅推文字" },
+    });
+    assert.equal(noKeyRes.body.result.structuredContent.delivered, true);
+    assert.equal(noKeyRes.body.result.structuredContent.tts_scheduled, false);
 
-  const lateReceived = [];
-  const wsLate = { send(raw) { lateReceived.push(JSON.parse(raw)); } };
-  f.a.hub.flushDeviceInbox(wsLate, "wt_sleep");
-  assert.equal(lateReceived.length, 1);
-  assert.equal(lateReceived[0].text, "离线回复已排队");
+    const offlineRes = await f.rpc("tools/call", {
+      name: "reply_device",
+      arguments: { device_id: "wt_sleep", tab_id: "t_a", text: "离线回复已排队" },
+    });
+    assert.equal(offlineRes.body.result.isError, false);
+    assert.equal(offlineRes.body.result.structuredContent.delivered, false);
+    assert.equal(offlineRes.body.result.structuredContent.queued, true);
+    assert.equal(offlineRes.body.result.structuredContent.tts_scheduled, false);
+
+    const lateReceived = [];
+    const wsLate = { send(raw) { lateReceived.push(JSON.parse(raw)); } };
+    f.a.hub.flushDeviceInbox(wsLate, "wt_sleep");
+    assert.equal(lateReceived.length, 1);
+    assert.equal(lateReceived[0].text, "离线回复已排队");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
