@@ -75,36 +75,6 @@ class GroupRouter {
     return { instances, ...(errors.length ? { errors } : {}) };
   }
 
-  async replyDevice(args) {
-    const hashes = [...new Set(await Promise.all(this.group.members.map(digest)))];
-    const results = await Promise.allSettled(hashes.map(async (hash) => {
-      const stub = this.env.OTTY_HUB.get(this.env.OTTY_HUB.idFromName(hash));
-      const info = await (await stub.fetch(internalRequest("mcp-device-info", { device_id: args.device_id }))).json();
-      return info.online && info.mcp_enabled ? { stub, ...info } : null;
-    }));
-    const members = results.filter((r) => r.status === "fulfilled" && r.value).map((r) => r.value);
-    if (!members.length) throw new RouteError("No online MCP instances available in this group", 503);
-    let target = members.find((m) => m.has_device);
-    if (!target && args.tab_id) {
-      const matches = (await this.lists()).filter(
-        (r) => r.status === 200 && r.body.tabs?.some((tab) => tab.id === args.tab_id)
-      );
-      if (matches.length) target = matches[0].member;
-    }
-    if (!target) target = members[0];
-    const res = await target.stub.fetch(internalRequest("mcp-device-reply", {
-      device_id: args.device_id,
-      text: args.text,
-      tab_id: args.tab_id || "",
-      agent: args.agent || "",
-    }));
-    const body = await res.json();
-    if (res.status >= 400) {
-      throw new RouteError(typeof body?.detail === "string" ? body.detail : "Device reply failed", res.status);
-    }
-    return body;
-  }
-
   async resolve(args) {
     let member;
     if (args.tab_id) {
@@ -120,7 +90,18 @@ class GroupRouter {
 }
 
 export class OttyMcpRegistry {
-  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.replyRoutes = new Map();
+    this.expiredReplies = new Set();
+  }
+
+  _rememberExpiredReply(replyId) {
+    if (!replyId) return;
+    this.expiredReplies.add(replyId);
+    if (this.expiredReplies.size > 1024) this.expiredReplies.clear();
+  }
 
   async sync(body) {
     const groups = groupsSchema.parse(body.groups);
@@ -159,6 +140,34 @@ export class OttyMcpRegistry {
 
   async fetch(request) {
     const mode = request.headers.get("X-Otty-Mode");
+    if (mode === "reply-register") {
+      const body = await request.json();
+      if (body.old_reply_id) {
+        this.replyRoutes.delete(body.old_reply_id);
+        this._rememberExpiredReply(body.old_reply_id);
+      }
+      if (body.reply_id && body.token_hash) {
+        this.replyRoutes.set(body.reply_id, body.token_hash);
+      }
+      return json({ ok: true });
+    }
+    if (mode === "reply-revoke") {
+      const body = await request.json();
+      if (body.reply_id) {
+        this.replyRoutes.delete(body.reply_id);
+        this._rememberExpiredReply(body.reply_id);
+      }
+      return json({ ok: true });
+    }
+    if (mode === "reply-resolve") {
+      const body = await request.json();
+      const tokenHash = body.reply_id ? this.replyRoutes.get(body.reply_id) : null;
+      if (tokenHash) return json({ token_hash: tokenHash });
+      if (body.reply_id && this.expiredReplies.has(body.reply_id)) {
+        return json({ detail: "Reply link has expired (superseded by a new message or device disconnected)" }, 410);
+      }
+      return json({ detail: "Unknown or expired reply link" }, 404);
+    }
     if (mode === "mcp-publish") {
       try { return json({ groups: await this.sync(await request.json()) }); }
       catch { return json({ detail: "Invalid MCP group routes" }, 400); }

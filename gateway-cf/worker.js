@@ -15,19 +15,33 @@ function normalizeDeviceId(value) {
   return DEVICE_ID_RE.test(candidate) ? candidate : "";
 }
 
-function formatWalkieMessage(text, deviceId, tabId) {
+function generateReplyId() {
+  const bytes = new Uint8Array(18);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function formatWalkieMessage(text, replyUrl) {
   const clean = String(text || "").trim();
-  if (!deviceId) return clean;
-  const tabHint = tabId ? `、tab_id="${tabId}"` : "";
-  const ctxTab = tabId ? `, tab_id=${tabId}` : "";
+  if (!replyUrl) return clean;
   return (
     `${clean}\n\n` +
-    `[对讲机回复要求] 此消息来自用户的手持 AI 对讲机（device_id=${deviceId}${ctxTab}）。` +
-    `处理完成后，请务必调用 Otty MCP 的 reply_device 工具，` +
-    `传入 device_id="${deviceId}"${tabHint}。` +
+    `[对讲机回复要求] 此消息来自用户的手持 AI 对讲机。` +
+    `处理完成后，请直接执行下面的 curl 把结果推送回对讲机` +
+    `（本轮对话内可多次调用；用户发送新消息或设备断开连接后该链接自动失效）：\n` +
+    `curl -s -X POST '${replyUrl}' -H 'Content-Type: application/json' -d '{"text":"你的回复内容"}'\n` +
     `回复必须精简、纯文本无Markdown、适合口语播报：直接给出结果和结论，` +
     `禁止扩展和发散（除非用户追问）；如有重要注意事项可简要提醒，不要展开具体细节。`
   );
+}
+
+function buildPublicReplyUrl(request, url, replyId, env) {
+  const explicit = String(env?.OTTY_GATEWAY_PUBLIC_URL || "").trim().replace(/\/+$/, "");
+  if (explicit) return `${explicit}/reply/${replyId}`;
+  const prefix =
+    (request.headers.get("X-Forwarded-Prefix") || "").trim().replace(/\/+$/, "") ||
+    (url.pathname.startsWith("/otty/") ? "/otty" : "");
+  return `${url.origin}${prefix}/reply/${replyId}`;
 }
 
 function pcm16ToWavBase64(chunks, totalBytes, sampleRate = 16000) {
@@ -637,10 +651,58 @@ export class OttyInstanceHub {
     this.subscribers = new Set();
     this.wsDevices = new Map();
     this.deviceInbox = new Map();
+    this.replyBindings = new Map();
+    this.wsReplyId = new Map();
+    this.expiredReplyIds = new Set();
     this.pending = new Map();
     this.mcpConfig = null;
     this.mcpKeys = new Set();
     this.connectionId = null;
+  }
+
+  _rememberExpiredReply(replyId) {
+    if (!replyId) return;
+    this.expiredReplyIds.add(replyId);
+    if (this.expiredReplyIds.size > 1024) this.expiredReplyIds.clear();
+  }
+
+  async issueReplyId(ws, deviceId, tabId) {
+    const oldId = this.wsReplyId.get(ws) || "";
+    if (oldId) {
+      this.replyBindings.delete(oldId);
+      this._rememberExpiredReply(oldId);
+    }
+    const replyId = generateReplyId();
+    this.replyBindings.set(replyId, { ws, deviceId, tabId });
+    this.wsReplyId.set(ws, replyId);
+    if (this.env?.OTTY_MCP && this.tokenHash) {
+      try {
+        await registry(this.env).fetch(
+          internalRequest("reply-register", {
+            reply_id: replyId,
+            old_reply_id: oldId,
+            token_hash: this.tokenHash,
+          })
+        );
+      } catch {
+        // Ignore registry errors in isolated unit tests
+      }
+    }
+    return replyId;
+  }
+
+  revokeReplyForWs(ws) {
+    const oldId = this.wsReplyId.get(ws);
+    if (!oldId) return;
+    this.wsReplyId.delete(ws);
+    this.replyBindings.delete(oldId);
+    this._rememberExpiredReply(oldId);
+    if (this.env?.OTTY_MCP) {
+      const p = registry(this.env)
+        .fetch(internalRequest("reply-revoke", { reply_id: oldId }))
+        .catch(() => {});
+      if (this.ctx && typeof this.ctx.waitUntil === "function") this.ctx.waitUntil(p);
+    }
   }
 
   bindDevice(ws, deviceId) {
@@ -1075,9 +1137,18 @@ export class OttyInstanceHub {
         );
         return;
       }
-      const outbound = appendReplyHint
-        ? formatWalkieMessage(transcript, targetDeviceId, targetTabId)
-        : transcript;
+      let replyId = "";
+      let replyUrl = "";
+      let outbound = transcript;
+      if (appendReplyHint) {
+        replyId = await this.issueReplyId(
+          server,
+          targetDeviceId || "walkie",
+          targetTabId
+        );
+        replyUrl = buildPublicReplyUrl(request, url, replyId, this.env);
+        outbound = formatWalkieMessage(transcript, replyUrl);
+      }
       const { status, body } = await this.forwardToAgent(
         "POST",
         `/api/v1/tabs/${targetTabId}/messages`,
@@ -1105,6 +1176,7 @@ export class OttyInstanceHub {
           tab_id: targetTabId,
           text: transcript,
           sent: true,
+          ...(replyId ? { reply_id: replyId, reply_url: replyUrl } : {}),
         })
       );
     };
@@ -1300,6 +1372,7 @@ export class OttyInstanceHub {
     });
 
     const onClose = () => {
+      this.revokeReplyForWs(server);
       this.subscribers.delete(server);
       this.unbindDevice(server);
       if (this.agentWs) {
@@ -1344,29 +1417,88 @@ export class OttyInstanceHub {
       return jsonResponse({ online: !!this.agentWs, instance_id: this.instanceId,
         mcp_enabled: !!this.mcpConfig?.enabled, permissions: this.mcpConfig?.permissions || [] });
     }
-    if (mode === "mcp-device-info") {
-      const body = await request.json();
-      return jsonResponse({
-        online: !!this.agentWs,
-        instance_id: this.instanceId,
-        mcp_enabled: !!this.mcpConfig?.enabled,
-        permissions: this.mcpConfig?.permissions || [],
-        has_device: this.hasOnlineDevice(normalizeDeviceId(body.device_id)),
-      });
-    }
-    if (mode === "mcp-device-reply") {
-      const body = await request.json();
-      if (!this.agentWs) return jsonResponse({ detail: "Instance offline" }, 503);
-      if (!this.mcpConfig?.enabled || !this.mcpConfig.permissions.includes("control")) {
-        return jsonResponse({ detail: "MCP operation denied by local host permissions" }, 403);
+    if (mode === "http-reply") {
+      const replyId = request.headers.get("X-Otty-Reply-Id") || "";
+      const binding = this.replyBindings.get(replyId);
+      if (!binding) {
+        if (this.expiredReplyIds.has(replyId)) {
+          return jsonResponse(
+            { detail: "Reply link has expired (superseded by a new message or device disconnected)" },
+            410,
+            cors
+          );
+        }
+        return jsonResponse({ detail: "Unknown or expired reply link" }, 404, cors);
       }
-      const devId = normalizeDeviceId(body.device_id);
-      if (!devId) return jsonResponse({ detail: "Invalid device_id" }, 400);
-      const result = this.pushDeviceReply(devId, body.text, body.tab_id || "", body.agent || "");
-      result.tts_scheduled = result.delivered
-        ? this.scheduleDeviceTts(devId, result.message_id, body.text)
-        : false;
-      return jsonResponse(result);
+      const raw = await request.text();
+      if (!raw || raw.length > 16384) {
+        return jsonResponse({ detail: "Request body must be 1-16384 bytes" }, 400, cors);
+      }
+      let text = "";
+      let agentOverride = "";
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const key of ["text", "message", "content"]) {
+            if (typeof parsed[key] === "string" && parsed[key].trim()) {
+              text = parsed[key].trim();
+              break;
+            }
+          }
+          if (typeof parsed.agent === "string") agentOverride = parsed.agent.trim().slice(0, 64);
+        } else if (typeof parsed === "string") {
+          text = parsed.trim();
+        }
+      } catch {
+        text = raw.trim();
+      }
+      if (!text) return jsonResponse({ detail: "text is required" }, 400, cors);
+      text = text.slice(0, 500);
+
+      if (!this.subscribers.has(binding.ws)) {
+        this.revokeReplyForWs(binding.ws);
+        return jsonResponse({ detail: "Walkie-talkie device is disconnected" }, 410, cors);
+      }
+
+      const resolvedAgent =
+        agentOverride || this.resolveTabLabel(binding.tabId) || "Agent";
+      const msgId = `msg_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const payload = {
+        type: "event",
+        event: "device.reply",
+        id: msgId,
+        instance_id: this.instanceId,
+        device_id: binding.deviceId,
+        tab_id: binding.tabId,
+        agent: resolvedAgent,
+        text,
+        ts: Date.now(),
+      };
+      try {
+        binding.ws.send(JSON.stringify(payload));
+      } catch {
+        this.subscribers.delete(binding.ws);
+        this.unbindDevice(binding.ws);
+        this.revokeReplyForWs(binding.ws);
+        return jsonResponse({ detail: "Walkie-talkie device disconnected" }, 410, cors);
+      }
+      if (!this.wsDevices.has(binding.ws) && binding.deviceId) {
+        this.wsDevices.set(binding.ws, binding.deviceId);
+      }
+      const ttsScheduled = this.scheduleDeviceTts(binding.deviceId, msgId, text);
+      return jsonResponse(
+        {
+          ok: true,
+          delivered: true,
+          tts_scheduled: ttsScheduled,
+          message_id: msgId,
+          device_id: binding.deviceId,
+          tab_id: binding.tabId,
+          agent: resolvedAgent,
+        },
+        200,
+        cors
+      );
     }
     if (mode === "mcp-sync") {
       const body = await request.json();
@@ -1516,6 +1648,34 @@ export default {
     // 1. Gateway 健康检查
     if (path === "/gateway/health") {
       return jsonResponse({ status: "ok", runtime: "cloudflare-workers" }, 200, cors);
+    }
+
+    // 1.5 对讲机临时回复回调 URL: POST /reply/{reply_id}（支持 /otty/reply/{reply_id}）
+    const replyMatch = path.match(/^\/reply\/([A-Za-z0-9_-]{8,128})$/);
+    if (replyMatch) {
+      if (request.method !== "POST") {
+        return jsonResponse({ detail: "Method Not Allowed (use POST)" }, 405, cors);
+      }
+      const replyId = replyMatch[1];
+      const lookup = await registry(env).fetch(
+        internalRequest("reply-resolve", { reply_id: replyId })
+      );
+      if (!lookup.ok) {
+        return jsonResponse(await lookup.json(), lookup.status, cors);
+      }
+      const { token_hash: targetHash } = await lookup.json();
+      const hubId = env.OTTY_HUB.idFromName(targetHash);
+      const fwdHeaders = new Headers(request.headers);
+      fwdHeaders.set("X-Otty-Mode", "http-reply");
+      fwdHeaders.set("X-Otty-Reply-Id", replyId);
+      const rawBody = await request.text();
+      return env.OTTY_HUB.get(hubId).fetch(
+        new Request(request.url, {
+          method: "POST",
+          headers: fwdHeaders,
+          body: rawBody,
+        })
+      );
     }
 
     // 2. 静态 PWA 页面与资源（支持 /、/otty/、/pwa/ 等路径）

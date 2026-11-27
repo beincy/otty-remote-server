@@ -37,7 +37,6 @@ INSTRUCTIONS = (
 
 TAB_ID_RE = re.compile(r"^t_[A-Za-z0-9_-]+$")
 PANE_ID_RE = re.compile(r"^p_[A-Za-z0-9_-]+$")
-DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 NAMED_KEYS = {
     "Enter",
@@ -277,7 +276,7 @@ def _view_target(value: Any) -> str:
     _no_nul(value)
     if "\r" in value or "\n" in value:
         raise InvalidParams("Line breaks are not allowed in view target")
-    if value.startswith(("http://", "https://")) or value.startswith("/"):
+    if value.startswith(("http://", "https://", "/")):
         return value
     raise InvalidParams("Use an absolute host path or http(s):// URL")
 
@@ -418,58 +417,6 @@ class GroupRouter:
                     }
                 )
         return {"instances": instances, **({"errors": errors} if errors else {})}
-
-    async def reply_device(
-        self,
-        device_id: str,
-        text: str,
-        tab_id: str | None = None,
-        agent: str | None = None,
-    ) -> dict[str, Any]:
-        members = await self.members()
-        if not members:
-            raise OperationError(
-                "offline",
-                "No online MCP instances available in this group",
-                {"http_status": 503},
-            )
-        # 1. Prefer any online member that currently has this device connected.
-        target_session = next(
-            (m for m in members if m.has_online_device(device_id)), None
-        )
-        # 2. If offline, fall back to the member owning tab_id (if supplied), else first member.
-        if target_session is None and tab_id:
-            with_tab = [
-                result["member"]
-                for result in await self.lists()
-                if result["status"] == 200
-                and isinstance(result["body"], dict)
-                and any(
-                    tab.get("id") == tab_id
-                    for tab in result["body"].get("tabs", [])
-                    if isinstance(tab, dict)
-                )
-            ]
-            if with_tab:
-                target_session = with_tab[0]
-        if target_session is None:
-            target_session = members[0]
-        if "control" not in target_session.mcp_permissions:
-            raise OperationError(
-                "operation_failed",
-                "MCP operation denied by local host permissions",
-                {"http_status": 403},
-            )
-        result = await target_session.push_device_reply(
-            device_id, text, tab_id=tab_id, agent=agent
-        )
-        if result.get("delivered"):
-            result["tts_scheduled"] = self.hub.schedule_device_tts(
-                target_session, device_id, result["message_id"], text
-            )
-        else:
-            result["tts_scheduled"] = False
-        return result
 
     async def resolve(self, args: dict[str, Any]) -> Any:
         session: Any = None
@@ -862,49 +809,6 @@ async def run_open_view(args, target, router):
         },
     )
     return {"view": result}
-
-
-@tool(
-    "reply_device",
-    "control",
-    "Push a concise, spoken-friendly plain-text reply back to a user's handheld "
-    "AI walkie-talkie device via the Gateway. Give the result and conclusion "
-    "directly without expanding or digressing; briefly flag cautions without details.",
-    {
-        "device_id": f_pattern(
-            DEVICE_ID_RE,
-            "Target walkie-talkie device ID from the user's message (e.g. wt_a1b2c3)",
-        ),
-        "text": f_text(
-            500,
-            "Concise, conversational plain-text result/conclusion (no Markdown, no elaboration)",
-        ),
-        "tab_id": FieldSpec(
-            {
-                "type": "string",
-                "pattern": TAB_ID_RE.pattern,
-                "description": "Source Otty tab ID so the device groups replies by agent",
-            },
-            required=False,
-            default=None,
-            validate=lambda v: v,
-        ),
-        "agent": f_text(
-            64,
-            "Optional short sender label (e.g. Claude, Codex, tab title)",
-            required=False,
-        ),
-    },
-    write=False,
-    resolve_target=False,
-)
-async def run_reply_device(args, target, router):
-    return await router.reply_device(
-        args["device_id"],
-        args["text"],
-        tab_id=args.get("tab_id"),
-        agent=args.get("agent"),
-    )
 
 
 # --- JSON-RPC layer ---------------------------------------------------------

@@ -270,7 +270,9 @@ test("official SDK client initializes, lists and calls tools through the group e
   await client.connect(new StreamableHTTPClientTransport(new URL("https://otty.example/mcp"), {
     requestInit: { headers: { Authorization: `Bearer ${KEY}` } }, fetch: (url, init) => worker.fetch(new Request(url, init), f.env),
   }));
-  assert.equal((await client.listTools()).tools.length, 11);
+  const listed = await client.listTools();
+  assert.equal(listed.tools.length, 10);
+  assert.ok(!listed.tools.some((t) => t.name === "reply_device"));
   const result = await client.callTool({ name: "inspect_tab", arguments: { tab_id: "t_b" } });
   assert.deepEqual(result.structuredContent.screen.lines, ["inst_b"]);
   const execRes = await client.callTool({
@@ -306,11 +308,11 @@ test("protocol errors, notifications and unsupported methods", async () => {
   assert.equal(result.response.status, 400);
 });
 
-test("reply_device pushes to targeted online device, streams TTS PCM, and queues for offline device", async () => {
+test("ephemeral /reply/{id} pushes to bound device, streams TTS PCM, and expires on new turn or disconnect", async () => {
   const f = await fixture();
   const samplePcm = new Uint8Array(3200);
   samplePcm.fill(7);
-  // Build minimal 16 kHz mono WAV so DashScope TTS parser runs end-to-end.
+  // Build minimal 16 kHz mono WAV so DashScope HTTP TTS parser runs end-to-end.
   const wav = new Uint8Array(44 + samplePcm.byteLength);
   const view = new DataView(wav.buffer);
   for (const [o, s] of [[0, "RIFF"], [8, "WAVE"], [12, "fmt "], [36, "data"]]) {
@@ -356,13 +358,31 @@ test("reply_device pushes to targeted online device, streams TTS PCM, and queues
     f.b.hub.subscribers.add(ws2);
     f.b.hub.bindDevice(ws2, "wt_beta");
 
-    const res = await f.rpc("tools/call", {
-      name: "reply_device",
-      arguments: { device_id: "wt_beta", tab_id: "t_b", agent: "Codex", text: "构建已完成" },
-    });
-    assert.equal(res.body.result.isError, false);
-    assert.equal(res.body.result.structuredContent.delivered, true);
-    assert.equal(res.body.result.structuredContent.tts_scheduled, true);
+    // Unknown ID -> 404
+    const missing = await worker.fetch(
+      new Request("https://otty.example/otty/reply/nonexistent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "hello" }),
+      }),
+      f.env
+    );
+    assert.equal(missing.status, 404);
+
+    // Issue turn 1 reply ID on ws2
+    const replyId1 = await f.b.hub.issueReplyId(ws2, "wt_beta", "t_b");
+    const res1 = await worker.fetch(
+      new Request(`https://otty.example/otty/reply/${replyId1}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "构建已完成", agent: "Codex" }),
+      }),
+      f.env
+    );
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json();
+    assert.equal(body1.delivered, true);
+    assert.equal(body1.tts_scheduled, true);
     await Promise.all(pendingTasks);
 
     assert.equal(received1.length, 0);
@@ -375,35 +395,53 @@ test("reply_device pushes to targeted online device, streams TTS PCM, and queues
     const totalBin = received2Bin.reduce((sum, b) => sum + b.byteLength, 0);
     assert.equal(totalBin, samplePcm.byteLength);
 
-    // Without gateway API key, TTS is skipped cleanly (no fallback to local server).
+    // Same replyId1 can be reused multiple times in the same turn; without API key TTS is skipped
     f.env.DASHSCOPE_API_KEY = "";
-    const noKeyRes = await f.rpc("tools/call", {
-      name: "reply_device",
-      arguments: { device_id: "wt_beta", tab_id: "t_b", text: "无密钥仅推文字" },
-    });
-    assert.equal(noKeyRes.body.result.structuredContent.delivered, true);
-    assert.equal(noKeyRes.body.result.structuredContent.tts_scheduled, false);
+    const res2 = await worker.fetch(
+      new Request(`https://otty.example/reply/${replyId1}`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: "无密钥仅推文字",
+      }),
+      f.env
+    );
+    assert.equal(res2.status, 200);
+    const body2 = await res2.json();
+    assert.equal(body2.delivered, true);
+    assert.equal(body2.tts_scheduled, false);
 
-    const offlineRes = await f.rpc("tools/call", {
-      name: "reply_device",
-      arguments: { device_id: "wt_sleep", tab_id: "t_a", text: "离线回复已排队" },
-    });
-    assert.equal(offlineRes.body.result.isError, false);
-    assert.equal(offlineRes.body.result.structuredContent.delivered, false);
-    assert.equal(offlineRes.body.result.structuredContent.queued, true);
-    assert.equal(offlineRes.body.result.structuredContent.tts_scheduled, false);
+    // Turn 2 on ws2 immediately invalidates replyId1 (410)
+    const replyId2 = await f.b.hub.issueReplyId(ws2, "wt_beta", "t_b");
+    assert.notEqual(replyId2, replyId1);
+    const stale = await worker.fetch(
+      new Request(`https://otty.example/reply/${replyId1}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "旧链接" }),
+      }),
+      f.env
+    );
+    assert.equal(stale.status, 410);
 
-    const lateReceived = [];
-    const wsLate = { send(raw) { lateReceived.push(JSON.parse(raw)); } };
-    f.a.hub.flushDeviceInbox(wsLate, "wt_sleep");
-    assert.equal(lateReceived.length, 1);
-    assert.equal(lateReceived[0].text, "离线回复已排队");
+    // Disconnecting ws2 invalidates replyId2 (410)
+    f.b.hub.revokeReplyForWs(ws2);
+    f.b.hub.subscribers.delete(ws2);
+    await Promise.all(pendingTasks);
+    const afterDisconnect = await worker.fetch(
+      new Request(`https://otty.example/reply/${replyId2}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "断开后" }),
+      }),
+      f.env
+    );
+    assert.equal(afterDisconnect.status, 410);
   } finally {
     globalThis.fetch = origFetch;
   }
 });
 
-test("CF gateway defaults TTS to DashScope WebSocket SpeechSynthesizer protocol", async () => {
+test("CF gateway defaults TTS to DashScope WebSocket SpeechSynthesizer protocol via /reply/{id}", async () => {
   const f = await fixture();
   const pcm24 = new Uint8Array(480 * 2);
   pcm24.fill(5);
@@ -449,11 +487,17 @@ test("CF gateway defaults TTS to DashScope WebSocket SpeechSynthesizer protocol"
     const wsDev = { send(raw) { if (typeof raw === "string") txt.push(JSON.parse(raw)); else bin.push(new Uint8Array(raw)); } };
     f.b.hub.subscribers.add(wsDev);
     f.b.hub.bindDevice(wsDev, "wt_ws_tts");
-    const res = await f.rpc("tools/call", {
-      name: "reply_device",
-      arguments: { device_id: "wt_ws_tts", tab_id: "t_b", text: "部署完成了" },
-    });
-    assert.equal(res.body.result.structuredContent.tts_scheduled, true);
+    const replyId = await f.b.hub.issueReplyId(wsDev, "wt_ws_tts", "t_b");
+    const res = await worker.fetch(
+      new Request(`https://otty.example/otty/reply/${replyId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "部署完成了" }),
+      }),
+      f.env
+    );
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).tts_scheduled, true);
     await Promise.all(pendingTasks);
     assert.ok(seenUrl.endsWith("/api-ws/v1/inference"));
     assert.deepEqual(sent.map((m) => m.header.action), ["run-task", "continue-task", "finish-task"]);

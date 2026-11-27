@@ -64,21 +64,44 @@ def normalize_device_id(value: Any) -> str:
     return candidate if DEVICE_ID_RE.fullmatch(candidate) else ""
 
 
-def format_walkie_message(text: str, device_id: str, tab_id: str) -> str:
-    """Append concise reply instructions so the agent responds via MCP reply_device."""
+def format_walkie_message(text: str, reply_url: str) -> str:
+    """Append concise curl callback instructions so any agent can reply to the walkie-talkie."""
     clean = text.strip()
-    if not device_id:
+    if not reply_url:
         return clean
-    tab_hint = f'、tab_id="{tab_id}"' if tab_id else ""
     return (
         f"{clean}\n\n"
-        f"[对讲机回复要求] 此消息来自用户的手持 AI 对讲机（device_id={device_id}"
-        f"{f', tab_id={tab_id}' if tab_id else ''}）。"
-        f"处理完成后，请务必调用 Otty MCP 的 reply_device 工具，"
-        f'传入 device_id="{device_id}"{tab_hint}。'
+        f"[对讲机回复要求] 此消息来自用户的手持 AI 对讲机。"
+        f"处理完成后，请直接执行下面的 curl 把结果推送回对讲机"
+        f"（本轮对话内可多次调用；用户发送新消息或设备断开连接后该链接自动失效）：\n"
+        f"curl -s -X POST '{reply_url}' -H 'Content-Type: application/json' -d '{{\"text\":\"你的回复内容\"}}'\n"
         f"回复必须精简、纯文本无Markdown、适合口语播报：直接给出结果和结论，"
         f"禁止扩展和发散（除非用户追问）；如有重要注意事项可简要提醒，不要展开具体细节。"
     )
+
+
+def build_public_reply_url(
+    websocket: WebSocket, reply_id: str, public_base_url: str = ""
+) -> str:
+    base = public_base_url.strip().rstrip("/")
+    if not base:
+        proto = (
+            websocket.headers.get("x-forwarded-proto")
+            or ("https" if websocket.url.scheme == "wss" else "http")
+        ).split(",")[0].strip()
+        host = (
+            websocket.headers.get("x-forwarded-host")
+            or websocket.headers.get("host")
+            or websocket.url.netloc
+        ).split(",")[0].strip()
+        prefix = (
+            websocket.headers.get("x-forwarded-prefix")
+            or str(websocket.scope.get("root_path") or "")
+        ).rstrip("/")
+        if not prefix and websocket.url.path.startswith("/otty/"):
+            prefix = "/otty"
+        base = f"{proto}://{host}{prefix}"
+    return f"{base}/reply/{reply_id}"
 
 
 def token_digest(token: str) -> str:
@@ -98,6 +121,9 @@ class GatewaySettings:
     # Where MCP group routes/subscriptions/write receipts persist across
     # restarts (the Workers version keeps them in Durable Object SQLite).
     mcp_store: Path | None = None
+    # Optional explicit public gateway base URL (e.g. https://example.com/otty)
+    # used to construct walkie-talkie reply callback URLs behind path-stripping proxies.
+    public_url: str = ""
 
     def __post_init__(self):
         if len(self.register_key.strip()) < MIN_SECRET_LENGTH:
@@ -120,6 +146,7 @@ class GatewaySettings:
         )
         mcp_origins = os.getenv("OTTY_MCP_ALLOWED_ORIGINS") or ""
         store = (os.getenv("OTTY_GATEWAY_MCP_STORE") or "").strip()
+        public_url = (os.getenv("OTTY_GATEWAY_PUBLIC_URL") or "").strip().rstrip("/")
         return cls(
             register_key=key,
             cors_origins=tuple(x.strip() for x in origins.split(",") if x.strip()),
@@ -127,6 +154,7 @@ class GatewaySettings:
                 x.strip() for x in mcp_origins.split(",") if x.strip()
             ),
             mcp_store=Path(store).expanduser() if store else None,
+            public_url=public_url,
         )
 
 
@@ -330,6 +358,15 @@ class InstanceSession:
             self.ws_devices.pop(ws, None)
 
 
+@dataclass
+class ReplyBinding:
+    reply_id: str
+    instance_id: str
+    websocket: WebSocket
+    device_id: str
+    tab_id: str
+
+
 class GatewayHub:
     def __init__(
         self,
@@ -342,9 +379,48 @@ class GatewayHub:
         self.waiting_subscribers: dict[str, set[WebSocket]] = {}
         self.waiting_ws_devices: dict[str, dict[WebSocket, str]] = {}
         self.waiting_device_inbox: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        # Ephemeral per-turn walkie-talkie reply URLs:
+        # reply_id -> active binding; replaced on new turn, revoked on WS disconnect.
+        self.reply_bindings: dict[str, ReplyBinding] = {}
+        self.ws_reply_id: dict[WebSocket, str] = {}
+        self.expired_reply_ids: set[str] = set()
         self.registry = registry
         self.tts_settings = tts_settings or TtsSettings.from_env()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def issue_reply_id(
+        self,
+        instance_id: str,
+        websocket: WebSocket,
+        device_id: str,
+        tab_id: str,
+    ) -> str:
+        """Issue a fresh unique reply_id for this client WS and revoke any previous one."""
+        old_id = self.ws_reply_id.pop(websocket, None)
+        if old_id:
+            self.reply_bindings.pop(old_id, None)
+            self._remember_expired(old_id)
+        reply_id = secrets.token_urlsafe(18)
+        self.reply_bindings[reply_id] = ReplyBinding(
+            reply_id=reply_id,
+            instance_id=instance_id,
+            websocket=websocket,
+            device_id=device_id,
+            tab_id=tab_id,
+        )
+        self.ws_reply_id[websocket] = reply_id
+        return reply_id
+
+    def revoke_reply_for_ws(self, websocket: WebSocket) -> None:
+        old_id = self.ws_reply_id.pop(websocket, None)
+        if old_id:
+            self.reply_bindings.pop(old_id, None)
+            self._remember_expired(old_id)
+
+    def _remember_expired(self, reply_id: str) -> None:
+        self.expired_reply_ids.add(reply_id)
+        if len(self.expired_reply_ids) > 1024:
+            self.expired_reply_ids.clear()
 
     def schedule_device_tts(
         self, session: InstanceSession, device_id: str, message_id: str, text: str
@@ -690,6 +766,85 @@ def create_gateway_app(
     async def gateway_health():
         return {"status": "ok", "online_instances": len(hub.by_id)}
 
+    @app.post("/reply/{reply_id}", tags=["Walkie"])
+    async def walkie_reply_webhook(reply_id: str, request: Request):
+        """Ephemeral callback URL for an AI agent to push a concise reply back to the active walkie-talkie."""
+        binding = hub.reply_bindings.get(reply_id)
+        if binding is None:
+            if reply_id in hub.expired_reply_ids:
+                raise HTTPException(
+                    410, "Reply link has expired (superseded by a new message or device disconnected)"
+                )
+            raise HTTPException(404, "Unknown or expired reply link")
+
+        raw = await request.body()
+        if not raw or len(raw) > 16384:
+            raise HTTPException(400, "Request body must be 1-16384 bytes")
+        text = ""
+        agent_override = ""
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            text = raw.decode("utf-8", errors="replace").strip()
+        else:
+            if isinstance(parsed, dict):
+                for key in ("text", "message", "content"):
+                    val = parsed.get(key)
+                    if isinstance(val, str) and val.strip():
+                        text = val.strip()
+                        break
+                if isinstance(parsed.get("agent"), str):
+                    agent_override = parsed["agent"].strip()[:64]
+            elif isinstance(parsed, str):
+                text = parsed.strip()
+        if not text:
+            raise HTTPException(400, "text is required")
+        text = text[:500]
+
+        session = hub.by_id.get(binding.instance_id)
+        if session is None or binding.websocket not in session.subscribers:
+            hub.revoke_reply_for_ws(binding.websocket)
+            raise HTTPException(410, "Walkie-talkie device is disconnected")
+
+        resolved_agent = (
+            agent_override or session.resolve_tab_label(binding.tab_id) or "Agent"
+        )
+        msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+        payload: dict[str, Any] = {
+            "type": "event",
+            "event": "device.reply",
+            "id": msg_id,
+            "instance_id": session.instance_id,
+            "device_id": binding.device_id,
+            "tab_id": binding.tab_id,
+            "agent": resolved_agent,
+            "text": text,
+            "ts": int(time.time() * 1000),
+        }
+        try:
+            await binding.websocket.send_json(payload)
+        except (OSError, RuntimeError, WebSocketDisconnect) as exc:
+            session.subscribers.discard(binding.websocket)
+            session.unbind_device(binding.websocket)
+            hub.revoke_reply_for_ws(binding.websocket)
+            raise HTTPException(410, "Walkie-talkie device disconnected") from exc
+
+        # Ensure ws_devices binds this socket so TTS streams directly back to it.
+        if binding.websocket not in session.ws_devices and binding.device_id:
+            session.ws_devices[binding.websocket] = binding.device_id
+        tts_scheduled = hub.schedule_device_tts(
+            session, binding.device_id, msg_id, text
+        )
+        return {
+            "ok": True,
+            "delivered": True,
+            "tts_scheduled": tts_scheduled,
+            "message_id": msg_id,
+            "device_id": binding.device_id,
+            "tab_id": binding.tab_id,
+            "agent": resolved_agent,
+        }
+
     @app.websocket("/ws/agent")
     async def agent_tunnel(websocket: WebSocket):
         reg_key = (
@@ -820,11 +975,21 @@ def create_gateway_app(
                     }
                 )
                 return
-            outbound = (
-                format_walkie_message(transcript, target_device_id, target_tab_id)
-                if append_reply_hint
-                else transcript
-            )
+            reply_id = ""
+            reply_url = ""
+            if append_reply_hint:
+                reply_id = hub.issue_reply_id(
+                    session.instance_id,
+                    websocket,
+                    target_device_id or "walkie",
+                    target_tab_id,
+                )
+                reply_url = build_public_reply_url(
+                    websocket, reply_id, settings.public_url
+                )
+                outbound = format_walkie_message(transcript, reply_url)
+            else:
+                outbound = transcript
             try:
                 status, payload = await hub.forward(
                     current,
@@ -860,6 +1025,7 @@ def create_gateway_app(
                     "tab_id": target_tab_id,
                     "text": transcript,
                     "sent": True,
+                    **({"reply_id": reply_id, "reply_url": reply_url} if reply_id else {}),
                 }
             )
 
@@ -1067,6 +1233,7 @@ def create_gateway_app(
         except WebSocketDisconnect:
             pass
         finally:
+            hub.revoke_reply_for_ws(websocket)
             current = hub.by_id.get(session.instance_id) or session
             current.subscribers.discard(websocket)
             current.unbind_device(websocket)

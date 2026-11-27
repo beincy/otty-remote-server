@@ -16,6 +16,8 @@ services:
       OTTY_GATEWAY_CORS_ORIGINS: "${OTTY_GATEWAY_CORS_ORIGINS:-}"
       # MCP：浏览器客户端的精确 Origin 白名单（逗号分隔，不支持 *）
       OTTY_MCP_ALLOWED_ORIGINS: "${OTTY_MCP_ALLOWED_ORIGINS:-}"
+      # 可选：自定义公网完整入口地址（如 https://example.com/otty），用于生成对讲机回调 URL
+      OTTY_GATEWAY_PUBLIC_URL: "${OTTY_GATEWAY_PUBLIC_URL:-}"
       # MCP 组路由 / 订阅 / 写回执的持久化文件（重启后仍保留，对应 CF 版 DO SQLite）
       OTTY_GATEWAY_MCP_STORE: "${OTTY_GATEWAY_MCP_STORE:-/data/gateway-mcp.json}"
       # 语音输入 / 播报（按住说话 + 对讲机 TTS）：阿里云百炼 API Key，未配置则不可用
