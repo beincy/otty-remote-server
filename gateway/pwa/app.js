@@ -1,30 +1,124 @@
-const STORAGE_KEY = "otty_pwa_state_v1";
+const LEGACY_STORAGE_KEY = "otty_pwa_state_v1";
+const CONFIG_STORAGE_KEY = "otty_pwa_config_v2";
+const CACHE_STORAGE_KEY = "otty_pwa_cache_v2";
 
 const defaultState = {
-  token: "",
-  instanceId: "",
-  activeTabId: "",
+  activeInstanceKey: "",
   inputMode: "stream", // "stream" (实时流式输入, 默认) | "queue" (排队整发) | "now" (立即插话)
   fontSize: 12,
   wrap: true,
   keypadOpen: false,
-  recentCwds: [],
-  tabs: [],
-  screens: {},
+  pushBoundInstanceKey: "",
+  instances: [],
+  cacheByInstance: {},
 };
 
-function loadState() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    const parsed = raw ? { ...defaultState, ...JSON.parse(raw) } : { ...defaultState };
-    if (!["stream", "queue", "now"].includes(parsed.inputMode)) {
-      parsed.inputMode = "stream";
-    }
-    parsed.keypadOpen = false;
-    return parsed;
-  } catch {
-    return { ...defaultState };
+function createInstanceKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `k_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
   }
+  return `k_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeInstance(raw, fallbackIndex = 1) {
+  const token = String(raw?.token || "").trim();
+  const instanceId = String(raw?.instanceId || "").trim();
+  const name =
+    String(raw?.name || "").trim() ||
+    instanceId ||
+    `电脑 ${fallbackIndex}`;
+  return {
+    key: String(raw?.key || "").trim() || createInstanceKey(),
+    name,
+    token,
+    instanceId,
+    activeTabId: String(raw?.activeTabId || "").trim(),
+    recentCwds: Array.isArray(raw?.recentCwds)
+      ? raw.recentCwds.map((c) => String(c || "").trim()).filter(Boolean).slice(0, 6)
+      : [],
+  };
+}
+
+function loadState() {
+  const next = {
+    ...defaultState,
+    instances: [],
+    cacheByInstance: {},
+  };
+
+  try {
+    const rawConfig = localStorage.getItem(CONFIG_STORAGE_KEY);
+    if (rawConfig) {
+      const parsed = JSON.parse(rawConfig);
+      if (["stream", "queue", "now"].includes(parsed.inputMode)) {
+        next.inputMode = parsed.inputMode;
+      }
+      next.fontSize = Number(parsed.fontSize) || 12;
+      next.wrap = parsed.wrap !== undefined ? Boolean(parsed.wrap) : true;
+      next.pushBoundInstanceKey = String(parsed.pushBoundInstanceKey || "");
+      if (Array.isArray(parsed.instances)) {
+        next.instances = parsed.instances
+          .map((item, idx) => normalizeInstance(item, idx + 1))
+          .filter((item) => item.token);
+      }
+      next.activeInstanceKey = String(parsed.activeInstanceKey || "");
+    } else {
+      // 无损迁移旧版单实例存储 (otty_pwa_state_v1)
+      const rawLegacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+      if (rawLegacy) {
+        const legacy = JSON.parse(rawLegacy);
+        if (["stream", "queue", "now"].includes(legacy.inputMode)) {
+          next.inputMode = legacy.inputMode;
+        }
+        next.fontSize = Number(legacy.fontSize) || 12;
+        next.wrap = legacy.wrap !== undefined ? Boolean(legacy.wrap) : true;
+        const legacyToken = String(legacy.token || "").trim();
+        const legacyInstanceId = String(legacy.instanceId || "").trim();
+        if (legacyToken) {
+          const migrated = normalizeInstance(
+            {
+              name: legacyInstanceId || "默认电脑",
+              token: legacyToken,
+              instanceId: legacyInstanceId,
+              activeTabId: legacy.activeTabId || "",
+              recentCwds: legacy.recentCwds || [],
+            },
+            1
+          );
+          next.instances.push(migrated);
+          next.activeInstanceKey = migrated.key;
+          next.cacheByInstance[migrated.key] = {
+            tabs: Array.isArray(legacy.tabs) ? legacy.tabs : [],
+            screens: legacy.screens && typeof legacy.screens === "object" ? legacy.screens : {},
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupt config
+  }
+
+  try {
+    const rawCache = localStorage.getItem(CACHE_STORAGE_KEY);
+    if (rawCache) {
+      const parsedCache = JSON.parse(rawCache);
+      if (parsedCache && typeof parsedCache.byInstance === "object") {
+        next.cacheByInstance = { ...next.cacheByInstance, ...parsedCache.byInstance };
+      }
+    }
+  } catch {
+    // Ignore corrupt cache
+  }
+
+  if (next.instances.length) {
+    if (!next.instances.some((i) => i.key === next.activeInstanceKey)) {
+      next.activeInstanceKey = next.instances[0].key;
+    }
+  } else {
+    next.activeInstanceKey = "";
+  }
+  next.keypadOpen = false;
+  return next;
 }
 
 const state = loadState();
@@ -34,10 +128,13 @@ let pollTimer = null;
 let toastTimer = null;
 let stickToBottom = true;
 let loadingHistory = false;
+let switchEpoch = 0;
+let editingInstanceKey = "";
+const connModeByInstance = {};
 
-// In-memory per-tab input & synced state so page reloads never re-send stale text
-const inputByTab = {};
-const syncedByTab = {};
+// In-memory per-instance+tab input & synced state so page reloads never re-send stale text
+const inputByKey = {};
+const syncedByKey = {};
 let isComposing = false;
 let streamTimer = null;
 let streamInFlight = false;
@@ -45,7 +142,7 @@ let pendingFlushSubmit = false;
 
 // 语音输入：识别结果作为“草稿”填入输入框，草稿存在期间暂停流式同步（与流式输入互斥），
 // 用户修改后点发送才一次性写入终端。
-const voiceDraftByTab = {};
+const voiceDraftByKey = {};
 let voiceTranscribing = false;
 
 const el = {
@@ -79,11 +176,18 @@ const el = {
   voiceOverlay: document.getElementById("voice-overlay"),
   voiceTimer: document.getElementById("voice-timer"),
   voiceHint: document.getElementById("voice-hint"),
+  voiceActions: document.getElementById("voice-actions"),
+  btnVoiceCancel: document.getElementById("btn-voice-cancel"),
+  btnVoiceDone: document.getElementById("btn-voice-done"),
   btnDelivery: document.getElementById("btn-delivery"),
+  btnVoice: document.getElementById("btn-voice"),
   msgInput: document.getElementById("msg-input"),
   btnSend: document.getElementById("btn-send"),
   toast: document.getElementById("toast"),
   drawerTabs: document.getElementById("drawer-tabs"),
+  instanceSwitcher: document.getElementById("instance-switcher"),
+  instanceChips: document.getElementById("instance-chips"),
+  btnAddInstance: document.getElementById("btn-add-instance"),
   tabListCards: document.getElementById("tab-list-cards"),
   btnNewTab: document.getElementById("btn-new-tab"),
   modalNewTab: document.getElementById("modal-new-tab"),
@@ -100,26 +204,94 @@ const el = {
   btnPushTest: document.getElementById("btn-push-test"),
   pushStatusHint: document.getElementById("push-status-hint"),
   fontsizeGroup: document.getElementById("fontsize-group"),
-  inputToken: document.getElementById("input-token"),
-  inputInstance: document.getElementById("input-instance"),
-  btnSaveSettings: document.getElementById("input-save") || document.getElementById("btn-save-settings"),
+  btnSettingsAddInstance: document.getElementById("btn-settings-add-instance"),
+  instanceManageList: document.getElementById("instance-manage-list"),
+  modalInstance: document.getElementById("modal-instance"),
+  modalInstanceTitle: document.getElementById("modal-instance-title"),
+  inputInstName: document.getElementById("input-inst-name"),
+  inputInstToken: document.getElementById("input-inst-token"),
+  inputInstId: document.getElementById("input-inst-id"),
+  btnDeleteInstance: document.getElementById("btn-delete-instance"),
+  btnSaveInstance: document.getElementById("btn-save-instance"),
 };
 
-function saveState() {
+function currentInstance() {
+  if (!state.instances.length) return null;
+  return (
+    state.instances.find((inst) => inst.key === state.activeInstanceKey) ||
+    state.instances[0]
+  );
+}
+
+function getInstanceByKey(key) {
+  return state.instances.find((inst) => inst.key === key) || null;
+}
+
+function ensureInstanceCache(instKey) {
+  if (!instKey) return { tabs: [], screens: {} };
+  if (!state.cacheByInstance[instKey]) {
+    state.cacheByInstance[instKey] = { tabs: [], screens: {} };
+  }
+  const cache = state.cacheByInstance[instKey];
+  if (!Array.isArray(cache.tabs)) cache.tabs = [];
+  if (!cache.screens || typeof cache.screens !== "object") cache.screens = {};
+  return cache;
+}
+
+function activeToken() {
+  return currentInstance()?.token || "";
+}
+
+function activeInstanceId() {
+  return currentInstance()?.instanceId || "";
+}
+
+function activeTabId() {
+  return currentInstance()?.activeTabId || "";
+}
+
+function setActiveTabId(tabId, instKey = state.activeInstanceKey) {
+  const inst = getInstanceByKey(instKey);
+  if (inst) inst.activeTabId = tabId || "";
+}
+
+function activeTabs(instKey = state.activeInstanceKey) {
+  return instKey ? ensureInstanceCache(instKey).tabs : [];
+}
+
+function activeScreens(instKey = state.activeInstanceKey) {
+  return instKey ? ensureInstanceCache(instKey).screens : {};
+}
+
+function tabScopeKey(tabId, instKey = state.activeInstanceKey) {
+  return `${instKey || ""}:${tabId || ""}`;
+}
+
+function maskToken(token) {
+  if (!token) return "";
+  if (token.length <= 12) return `${token.slice(0, 4)}…`;
+  return `${token.slice(0, 8)}…${token.slice(-4)}`;
+}
+
+function saveConfig() {
   try {
     localStorage.setItem(
-      STORAGE_KEY,
+      CONFIG_STORAGE_KEY,
       JSON.stringify({
-        token: state.token,
-        instanceId: state.instanceId,
-        activeTabId: state.activeTabId,
+        activeInstanceKey: state.activeInstanceKey,
         inputMode: state.inputMode,
         fontSize: state.fontSize,
         wrap: state.wrap,
         keypadOpen: state.keypadOpen,
-        recentCwds: state.recentCwds.slice(0, 6),
-        tabs: state.tabs,
-        screens: state.screens,
+        pushBoundInstanceKey: state.pushBoundInstanceKey,
+        instances: state.instances.map((inst) => ({
+          key: inst.key,
+          name: inst.name,
+          token: inst.token,
+          instanceId: inst.instanceId,
+          activeTabId: inst.activeTabId,
+          recentCwds: (inst.recentCwds || []).slice(0, 6),
+        })),
       })
     );
   } catch {
@@ -127,17 +299,73 @@ function saveState() {
   }
 }
 
+function saveCache() {
+  try {
+    const trimmed = {};
+    state.instances.forEach((inst) => {
+      const entry = state.cacheByInstance[inst.key];
+      if (!entry) return;
+      const screens = {};
+      const activeId = inst.activeTabId;
+      // 仅持久化每个实例当前活跃 Tab 最近 120 行，防止多实例撑爆 localStorage 配额
+      if (activeId && entry.screens?.[activeId]) {
+        const sc = entry.screens[activeId];
+        screens[activeId] = {
+          lines: Array.isArray(sc.lines) ? sc.lines.slice(-120) : [],
+          nextBefore: sc.nextBefore || null,
+          hasMore: Boolean(sc.hasMore),
+          capturedAt: sc.capturedAt,
+        };
+      }
+      trimmed[inst.key] = {
+        tabs: Array.isArray(entry.tabs) ? entry.tabs : [],
+        screens,
+      };
+    });
+    localStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify({ byInstance: trimmed }));
+  } catch {
+    // Ignore cache storage quota errors; config is stored separately
+  }
+}
+
+function saveState() {
+  saveConfig();
+  saveCache();
+}
+
 function importHashCredentials() {
-  if (!location.hash || location.hash.length < 2) return;
+  if (!location.hash || location.hash.length < 2) return null;
   const params = new URLSearchParams(location.hash.slice(1));
   const token = (params.get("token") || "").trim();
   const instance = (params.get("instance") || "").trim();
-  if (token) {
-    state.token = token;
-    if (instance) state.instanceId = instance;
-    saveState();
-    history.replaceState(null, "", location.pathname + location.search);
+  const name = (params.get("name") || "").trim();
+  if (!token) return null;
+
+  let toastMsg = "";
+  const existing = state.instances.find((inst) => inst.token === token);
+  if (existing) {
+    if (instance && !existing.instanceId) existing.instanceId = instance;
+    if (name && (existing.name === "默认电脑" || existing.name === existing.instanceId)) {
+      existing.name = name;
+    }
+    state.activeInstanceKey = existing.key;
+    toastMsg = `已切换到「${existing.name}」`;
+  } else {
+    const created = normalizeInstance(
+      {
+        name: name || instance || `电脑 ${state.instances.length + 1}`,
+        token,
+        instanceId: instance,
+      },
+      state.instances.length + 1
+    );
+    state.instances.push(created);
+    state.activeInstanceKey = created.key;
+    toastMsg = `已添加并切换到「${created.name}」`;
   }
+  saveConfig();
+  history.replaceState(null, "", location.pathname + location.search);
+  return toastMsg;
 }
 
 function showToast(message, isError = false) {
@@ -148,29 +376,39 @@ function showToast(message, isError = false) {
   toastTimer = setTimeout(() => el.toast.classList.add("hidden"), 2200);
 }
 
-function setConnectionStatus(mode, label) {
+function setConnectionStatus(mode, label, instKey = state.activeInstanceKey) {
+  if (instKey) {
+    connModeByInstance[instKey] = mode;
+  }
+  if (instKey && instKey !== state.activeInstanceKey) return;
   el.connDot.className = `conn-dot ${mode}`;
   if (el.connDotSidebar) el.connDotSidebar.className = `conn-dot ${mode}`;
   el.connLabel.textContent = label;
+  renderInstances();
 }
 
-function apiBasePath() {
-  const id = state.instanceId.trim();
+function apiBasePath(inst = currentInstance()) {
+  const id = (inst?.instanceId || "").trim();
   // 相对路径：页面在 /、/otty 或任何反代前缀下都能正确解析
   return id ? `i/${encodeURIComponent(id)}/api/v1` : "api/v1";
 }
 
-async function apiRequest(path, { method = "GET", params = null, body = null } = {}) {
-  if (!state.token) {
-    throw new Error("请先配置实例 Token");
+async function apiRequest(
+  path,
+  { method = "GET", params = null, body = null, instance = null } = {}
+) {
+  const inst = instance || currentInstance();
+  const token = inst?.token || "";
+  if (!token) {
+    throw new Error("请先添加电脑实例并配置 Token");
   }
-  const url = new URL(apiBasePath() + path, location.href);
+  const url = new URL(apiBasePath(inst) + path, location.href);
   if (params) {
     Object.entries(params).forEach(([k, v]) => {
       if (v !== null && v !== undefined && v !== "") url.searchParams.set(k, v);
     });
   }
-  const headers = { Authorization: `Bearer ${state.token}` };
+  const headers = { Authorization: `Bearer ${token}` };
   if (body !== null) headers["Content-Type"] = "application/json";
   const res = await fetch(url, {
     method,
@@ -190,7 +428,9 @@ async function apiRequest(path, { method = "GET", params = null, body = null } =
 }
 
 function currentTab() {
-  return state.tabs.find((t) => t.id === state.activeTabId) || null;
+  const inst = currentInstance();
+  if (!inst) return null;
+  return activeTabs(inst.key).find((t) => t.id === inst.activeTabId) || null;
 }
 
 function shouldStreamTab(tab) {
@@ -246,23 +486,25 @@ function applyDisplayPrefs() {
   });
 }
 
-function applyScreenPage(tabId, page) {
-  state.screens[tabId] = {
+function applyScreenPage(tabId, page, instKey = state.activeInstanceKey) {
+  if (!instKey) return;
+  const cache = ensureInstanceCache(instKey);
+  cache.screens[tabId] = {
     lines: page.lines || [],
     nextBefore: page.nextBefore || null,
     hasMore: Boolean(page.hasMore),
     capturedAt: page.captured_at,
   };
-  const tab = state.tabs.find((t) => t.id === tabId);
+  const tab = cache.tabs.find((t) => t.id === tabId);
   if (tab && page.agent_state !== undefined) {
     tab.agent_state = page.agent_state;
     if (page.agent) tab.agent = page.agent;
-    renderTabs();
+    if (instKey === state.activeInstanceKey) renderTabs();
   }
-  if (tabId === state.activeTabId) {
+  if (instKey === state.activeInstanceKey && tabId === activeTabId()) {
     renderScreen();
   }
-  saveState();
+  saveCache();
 }
 
 function computeStreamDiff(synced, target) {
@@ -281,9 +523,10 @@ function computeStreamDiff(synced, target) {
 
 function scheduleStreamSync(immediate = false) {
   clearTimeout(streamTimer);
+  const inst = currentInstance();
   const active = currentTab();
-  if (!shouldStreamTab(active)) return;
-  if (voiceDraftByTab[active.id]) return;
+  if (!inst || !shouldStreamTab(active)) return;
+  if (voiceDraftByKey[tabScopeKey(active.id, inst.key)]) return;
   if (isComposing && !immediate) return;
   streamTimer = setTimeout(
     () => {
@@ -295,20 +538,26 @@ function scheduleStreamSync(immediate = false) {
 
 async function pumpStreamQueue() {
   if (streamInFlight) return;
+  const inst = currentInstance();
   const active = currentTab();
-  if (!active || !active.writable || active.protected) return;
+  if (!inst || !active || !active.writable || active.protected) return;
+  const instKey = inst.key;
   const tabId = active.id;
+  const scopeKey = tabScopeKey(tabId, instKey);
+  const epoch = switchEpoch;
 
   streamInFlight = true;
   try {
     while (true) {
-      const currentSynced = syncedByTab[tabId] || "";
-      const target = tabId === state.activeTabId ? el.msgInput.value : inputByTab[tabId] || "";
+      if (epoch !== switchEpoch) break;
+      const isCurrentTarget = instKey === state.activeInstanceKey && tabId === activeTabId();
+      const currentSynced = syncedByKey[scopeKey] || "";
+      const target = isCurrentTarget ? el.msgInput.value : inputByKey[scopeKey] || "";
       const { backspaces, text } = computeStreamDiff(currentSynced, target);
-      const shouldSubmit = pendingFlushSubmit && tabId === state.activeTabId;
+      const shouldSubmit = pendingFlushSubmit && isCurrentTarget;
 
       // 语音草稿未发送前不做实时同步
-      if (voiceDraftByTab[tabId] && !shouldSubmit) {
+      if (voiceDraftByKey[scopeKey] && !shouldSubmit) {
         break;
       }
 
@@ -320,6 +569,7 @@ async function pumpStreamQueue() {
       stickToBottom = true;
       const page = await apiRequest(`/tabs/${encodeURIComponent(tabId)}/type`, {
         method: "POST",
+        instance: inst,
         body: {
           backspaces,
           text,
@@ -328,69 +578,202 @@ async function pumpStreamQueue() {
           limit: 60,
         },
       });
+      if (epoch !== switchEpoch) break;
 
       if (shouldSubmit) {
-        syncedByTab[tabId] = "";
-        inputByTab[tabId] = "";
-        delete voiceDraftByTab[tabId];
-        if (tabId === state.activeTabId) {
+        syncedByKey[scopeKey] = "";
+        inputByKey[scopeKey] = "";
+        delete voiceDraftByKey[scopeKey];
+        if (instKey === state.activeInstanceKey && tabId === activeTabId()) {
           el.msgInput.value = "";
           autoResizeInput();
         }
-        applyScreenPage(tabId, page);
-        setTimeout(() => fetchLatestScreen(tabId), 350);
-        setTimeout(() => fetchTabs(), 900);
+        applyScreenPage(tabId, page, instKey);
+        setTimeout(() => {
+          if (epoch === switchEpoch) fetchLatestScreen(tabId);
+        }, 350);
+        setTimeout(() => {
+          if (epoch === switchEpoch) fetchTabs();
+        }, 900);
         break;
       } else {
-        syncedByTab[tabId] = target;
-        applyScreenPage(tabId, page);
+        syncedByKey[scopeKey] = target;
+        applyScreenPage(tabId, page, instKey);
       }
 
       if (isComposing) break;
     }
   } catch (err) {
     pendingFlushSubmit = false;
-    showToast(err.message, true);
+    if (epoch === switchEpoch) {
+      showToast(err.message, true);
+    }
   } finally {
     streamInFlight = false;
   }
 }
 
 async function closeTabById(tab) {
-  if (!tab || tab.protected) return;
+  const inst = currentInstance();
+  if (!inst || !tab || tab.protected) return;
   if (!confirm(`确定关闭会话 "${tabDisplayName(tab)}" 吗？`)) return;
+  const epoch = switchEpoch;
+  const instKey = inst.key;
   try {
-    await apiRequest(`/tabs/${encodeURIComponent(tab.id)}`, { method: "DELETE" });
-    delete state.screens[tab.id];
-    delete inputByTab[tab.id];
-    delete syncedByTab[tab.id];
-    if (state.activeTabId === tab.id) {
-      state.activeTabId = "";
+    await apiRequest(`/tabs/${encodeURIComponent(tab.id)}`, { method: "DELETE", instance: inst });
+    const cache = ensureInstanceCache(instKey);
+    delete cache.screens[tab.id];
+    const scopeKey = tabScopeKey(tab.id, instKey);
+    delete inputByKey[scopeKey];
+    delete syncedByKey[scopeKey];
+    delete voiceDraftByKey[scopeKey];
+    if (inst.activeTabId === tab.id) {
+      inst.activeTabId = "";
     }
+    if (epoch !== switchEpoch) return;
     el.modalSettings.classList.add("hidden");
     await fetchTabs();
     showToast("已关闭会话");
   } catch (err) {
-    showToast(err.message, true);
+    if (epoch === switchEpoch) showToast(err.message, true);
   }
 }
 
+function renderInstances() {
+  if (!el.instanceChips) return;
+  el.instanceChips.innerHTML = "";
+
+  if (!state.instances.length) {
+    const hint = document.createElement("span");
+    hint.className = "instance-empty-hint";
+    hint.textContent = "未配置电脑实例，点右侧 ＋ 添加";
+    el.instanceChips.appendChild(hint);
+    return;
+  }
+
+  state.instances.forEach((inst) => {
+    const isActive = inst.key === state.activeInstanceKey;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `instance-chip${isActive ? " active" : ""}`;
+    chip.title = isActive
+      ? `${inst.name}（当前实例，点击管理）`
+      : `切换到 ${inst.name}`;
+
+    const dot = document.createElement("span");
+    const mode = isActive ? connModeByInstance[inst.key] || "offline" : "";
+    dot.className = `instance-chip-dot${mode ? ` ${mode}` : ""}`;
+
+    const label = document.createElement("span");
+    label.className = "instance-chip-name";
+    label.textContent = inst.name;
+
+    chip.append(dot, label);
+    chip.addEventListener("click", () => {
+      if (inst.key === state.activeInstanceKey) {
+        openInstanceModal(inst.key);
+      } else {
+        switchInstance(inst.key);
+      }
+    });
+    el.instanceChips.appendChild(chip);
+  });
+}
+
+function renderInstanceManageList() {
+  if (!el.instanceManageList) return;
+  el.instanceManageList.innerHTML = "";
+
+  if (!state.instances.length) {
+    const empty = document.createElement("div");
+    empty.className = "instance-manage-empty";
+    empty.textContent = "尚未添加任何电脑实例，点击右上角「＋ 添加实例」开始连接。";
+    el.instanceManageList.appendChild(empty);
+    return;
+  }
+
+  state.instances.forEach((inst) => {
+    const isActive = inst.key === state.activeInstanceKey;
+    const card = document.createElement("div");
+    card.className = `instance-manage-card${isActive ? " active" : ""}`;
+
+    const info = document.createElement("div");
+    info.className = "instance-manage-info";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "instance-manage-title";
+    const titleText = document.createElement("span");
+    titleText.className = "instance-manage-title-text";
+    titleText.textContent = inst.name;
+    titleRow.appendChild(titleText);
+    if (isActive) {
+      const badge = document.createElement("span");
+      badge.className = "instance-active-badge";
+      badge.textContent = "当前";
+      titleRow.appendChild(badge);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "instance-manage-meta";
+    meta.textContent = [maskToken(inst.token), inst.instanceId].filter(Boolean).join(" · ");
+
+    info.append(titleRow, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "instance-manage-actions";
+
+    if (!isActive) {
+      const btnUse = document.createElement("button");
+      btnUse.type = "button";
+      btnUse.className = "instance-mini-btn primary";
+      btnUse.textContent = "切换";
+      btnUse.addEventListener("click", () => {
+        el.modalSettings.classList.add("hidden");
+        switchInstance(inst.key);
+      });
+      actions.appendChild(btnUse);
+    }
+
+    const btnShare = document.createElement("button");
+    btnShare.type = "button";
+    btnShare.className = "instance-mini-btn";
+    btnShare.textContent = "链接";
+    btnShare.title = "复制一键导入链接";
+    btnShare.addEventListener("click", () => copyInstanceShareLink(inst));
+    actions.appendChild(btnShare);
+
+    const btnEdit = document.createElement("button");
+    btnEdit.type = "button";
+    btnEdit.className = "instance-mini-btn";
+    btnEdit.textContent = "编辑";
+    btnEdit.addEventListener("click", () => openInstanceModal(inst.key));
+    actions.appendChild(btnEdit);
+
+    card.append(info, actions);
+    el.instanceManageList.appendChild(card);
+  });
+}
+
 function renderTabs() {
-  const countStr = String(state.tabs.length || 0);
+  renderInstances();
+  const inst = currentInstance();
+  const tabs = activeTabs();
+  const countStr = String(tabs.length || 0);
   el.tabCountBadge.textContent = countStr;
   if (el.sidebarTabCount) el.sidebarTabCount.textContent = countStr;
 
-  if (state.tabs.length && !state.tabs.some((t) => t.id === state.activeTabId)) {
-    const preferred = state.tabs.find((t) => t.agent && !t.protected) || state.tabs[0];
-    state.activeTabId = preferred.id;
+  if (inst && tabs.length && !tabs.some((t) => t.id === inst.activeTabId)) {
+    const preferred = tabs.find((t) => t.agent && !t.protected) || tabs[0];
+    inst.activeTabId = preferred.id;
   }
 
+  const curTabId = activeTabId();
   el.tabListCards.innerHTML = "";
-  state.tabs.forEach((tab, idx) => {
+  tabs.forEach((tab, idx) => {
     const card = document.createElement("div");
     card.role = "button";
     card.tabIndex = 0;
-    card.className = `task-card${tab.id === state.activeTabId ? " active" : ""}`;
+    card.className = `task-card${tab.id === curTabId ? " active" : ""}`;
 
     const main = document.createElement("div");
     main.className = "task-card-main";
@@ -438,11 +821,20 @@ function renderTabs() {
   });
 
   const active = currentTab();
+  const showInstPrefix = inst && state.instances.length > 1;
   if (!active) {
     el.activeStateDot.className = "state-dot";
-    el.activeTitle.textContent = state.token ? "暂无会话" : "未连接";
-    el.activeSubtitle.textContent = state.token ? "点击新建会话开始工作" : "点击右上角 ⚙ 配置 Token";
+    el.activeTitle.textContent = inst ? (tabs.length ? tabDisplayName(tabs[0]) : "暂无会话") : "未连接";
+    el.activeSubtitle.textContent = inst
+      ? showInstPrefix
+        ? `${inst.name} · 点击新建会话开始工作`
+        : "点击新建会话开始工作"
+      : "点击右上角 ⚙ 添加电脑实例";
     el.keypadDrawer.classList.add("hidden");
+    el.msgInput.disabled = true;
+    if (el.btnVoice) el.btnVoice.disabled = true;
+    el.btnSend.disabled = true;
+    el.msgInput.placeholder = inst ? "暂无可用会话" : "请先添加电脑实例";
     return;
   }
 
@@ -456,7 +848,12 @@ function renderTabs() {
       : "";
   const stateLabel =
     STATE_TEXT[activeEffectiveState] || (active.protected ? "宿主保护" : "终端");
-  el.activeSubtitle.textContent = [active.agent || "Shell", shortDir, stateLabel]
+  el.activeSubtitle.textContent = [
+    showInstPrefix ? inst.name : "",
+    active.agent || "Shell",
+    shortDir,
+    stateLabel,
+  ]
     .filter(Boolean)
     .join(" · ");
 
@@ -468,6 +865,7 @@ function renderTabs() {
 
   const canInput = active.writable && !isAwaiting && !voiceTranscribing;
   el.msgInput.disabled = !canInput;
+  if (el.btnVoice) el.btnVoice.disabled = !canInput;
   el.btnSend.disabled = !canInput;
   if (voiceTranscribing) {
     el.msgInput.placeholder = "⏳ 正在识别...";
@@ -478,7 +876,7 @@ function renderTabs() {
   } else if (isAwaiting) {
     el.msgInput.placeholder = "请点上方按键回应";
   } else {
-    el.msgInput.placeholder = "按住说话";
+    el.msgInput.placeholder = "输入指令...";
   }
 }
 
@@ -494,8 +892,10 @@ function scrollToBottom() {
 }
 
 function renderScreen() {
-  if (!state.token) {
+  const inst = currentInstance();
+  if (!inst || !inst.token) {
     el.emptyState.classList.remove("hidden");
+    el.emptyDesc.textContent = "添加一个或多个电脑实例长 Token，即可在电脑或手机上自由切换管理全部 Agent 会话。";
     el.terminalCard.classList.add("hidden");
     el.historyBar.classList.add("hidden");
     return;
@@ -503,7 +903,7 @@ function renderScreen() {
   const active = currentTab();
   if (!active) {
     el.emptyState.classList.remove("hidden");
-    el.emptyDesc.textContent = "当前没有打开的会话，点击左上角菜单新建一个。";
+    el.emptyDesc.textContent = `当前实例「${inst.name}」没有打开的会话，点击左上角菜单新建一个。`;
     el.terminalCard.classList.add("hidden");
     el.historyBar.classList.add("hidden");
     return;
@@ -511,7 +911,7 @@ function renderScreen() {
 
   el.emptyState.classList.add("hidden");
   el.terminalCard.classList.remove("hidden");
-  const entry = state.screens[active.id];
+  const entry = activeScreens()[active.id];
   const lines = entry?.lines || [];
   el.screenLines.textContent = lines.length
     ? formatMobileTerminalLines(lines)
@@ -539,12 +939,14 @@ function renderScreen() {
 }
 
 async function selectTab(tabId) {
-  const prev = state.activeTabId;
+  const inst = currentInstance();
+  if (!inst) return;
+  const prev = inst.activeTabId;
   if (prev) {
-    inputByTab[prev] = el.msgInput.value;
+    inputByKey[tabScopeKey(prev, inst.key)] = el.msgInput.value;
   }
-  state.activeTabId = tabId;
-  el.msgInput.value = inputByTab[tabId] || "";
+  inst.activeTabId = tabId;
+  el.msgInput.value = inputByKey[tabScopeKey(tabId, inst.key)] || "";
   autoResizeInput();
   stickToBottom = true;
   renderTabs();
@@ -553,50 +955,128 @@ async function selectTab(tabId) {
   await fetchLatestScreen(tabId);
 }
 
-async function fetchTabs() {
-  if (!state.token) return;
-  try {
-    const data = await apiRequest("/tabs");
-    state.tabs = data.tabs || [];
-    if (el.connDot.classList.contains("offline")) {
-      setConnectionStatus("http", "在线");
+function disconnectWebSocket() {
+  clearTimeout(wsReconnectTimer);
+  wsReconnectTimer = null;
+  if (ws) {
+    try {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.close();
+    } catch {
+      // Ignore
     }
-    state.tabs
+    ws = null;
+  }
+}
+
+function switchInstance(targetKey, { silent = false } = {}) {
+  const prevInst = currentInstance();
+  if (prevInst && prevInst.activeTabId) {
+    inputByKey[tabScopeKey(prevInst.activeTabId, prevInst.key)] = el.msgInput.value;
+  }
+
+  // 安全中断正在进行的语音录音，防止识别结果跨实例写入
+  if (voicePress || voiceRec) {
+    abortActiveVoice();
+  }
+
+  switchEpoch += 1;
+  clearTimeout(streamTimer);
+  pendingFlushSubmit = false;
+  loadingHistory = false;
+  disconnectWebSocket();
+
+  const target = getInstanceByKey(targetKey);
+  state.activeInstanceKey = target ? target.key : "";
+
+  const nextTabId = target?.activeTabId || "";
+  el.msgInput.value = target && nextTabId ? inputByKey[tabScopeKey(nextTabId, target.key)] || "" : "";
+  if (el.inputCwd) el.inputCwd.value = "";
+  if (el.inputTitle) el.inputTitle.value = "";
+  autoResizeInput();
+  stickToBottom = true;
+  saveConfig();
+
+  if (!target) {
+    setConnectionStatus("offline", "未配置实例", "");
+    renderTabs();
+    renderScreen();
+    renderInstanceManageList();
+    return;
+  }
+
+  setConnectionStatus("offline", `正在连接 ${target.name}...`, target.key);
+  renderTabs();
+  renderScreen();
+  renderInstanceManageList();
+  connectWebSocket();
+  fetchTabs();
+  if (!silent) {
+    showToast(`已切换到「${target.name}」`);
+  }
+}
+
+async function fetchTabs() {
+  const inst = currentInstance();
+  if (!inst || !inst.token) return;
+  const epoch = switchEpoch;
+  const instKey = inst.key;
+  try {
+    const data = await apiRequest("/tabs", { instance: inst });
+    if (epoch !== switchEpoch) return;
+    const cache = ensureInstanceCache(instKey);
+    cache.tabs = data.tabs || [];
+    if (el.connDot.classList.contains("offline")) {
+      setConnectionStatus("http", "在线", instKey);
+    }
+    cache.tabs
       .map((t) => t.cwd)
       .filter(Boolean)
       .forEach((c) => {
-        if (!state.recentCwds.includes(c)) state.recentCwds.unshift(c);
+        if (!inst.recentCwds.includes(c)) inst.recentCwds.unshift(c);
       });
+    inst.recentCwds = inst.recentCwds.slice(0, 6);
     renderTabs();
     renderScreen();
     saveState();
-    if (state.activeTabId) {
-      await fetchLatestScreen(state.activeTabId);
+    if (inst.activeTabId) {
+      await fetchLatestScreen(inst.activeTabId);
     }
   } catch (err) {
-    setConnectionStatus("offline", "连接失败");
+    if (epoch !== switchEpoch) return;
+    setConnectionStatus("offline", "连接失败", instKey);
     showToast(err.message, true);
   }
 }
 
-async function fetchLatestScreen(tabId = state.activeTabId) {
-  if (!state.token || !tabId) return;
+async function fetchLatestScreen(tabId = activeTabId()) {
+  const inst = currentInstance();
+  if (!inst || !inst.token || !tabId) return;
+  const epoch = switchEpoch;
+  const instKey = inst.key;
   try {
     const page = await apiRequest(`/tabs/${encodeURIComponent(tabId)}/screen`, {
       params: { limit: 120 },
+      instance: inst,
     });
-    applyScreenPage(tabId, page);
+    if (epoch !== switchEpoch) return;
+    applyScreenPage(tabId, page, instKey);
   } catch (err) {
+    if (epoch !== switchEpoch) return;
     showToast(err.message, true);
   }
 }
 
 async function loadMoreHistory() {
   if (loadingHistory) return;
+  const inst = currentInstance();
   const active = currentTab();
-  if (!active) return;
-  const entry = state.screens[active.id];
+  if (!inst || !active) return;
+  const entry = activeScreens(inst.key)[active.id];
   if (!entry?.hasMore || !entry?.nextBefore) return;
+  const epoch = switchEpoch;
   loadingHistory = true;
   if (el.btnLoadMore) {
     el.btnLoadMore.textContent = "⏳ 正在加载更早记录...";
@@ -606,13 +1086,16 @@ async function loadMoreHistory() {
   try {
     const page = await apiRequest(`/tabs/${encodeURIComponent(active.id)}/screen`, {
       params: { limit: 120, before: entry.nextBefore },
+      instance: inst,
     });
+    if (epoch !== switchEpoch) return;
     entry.lines = [...(page.lines || []), ...entry.lines];
     entry.nextBefore = page.nextBefore || null;
     entry.hasMore = Boolean(page.hasMore);
     stickToBottom = false;
     renderScreen();
     const applyScrollOffset = () => {
+      if (epoch !== switchEpoch) return;
       const addedHeight = el.viewport.scrollHeight - prevHeight;
       if (addedHeight > 0) {
         el.viewport.scrollTop = addedHeight + Math.max(prevTop, 0);
@@ -621,21 +1104,27 @@ async function loadMoreHistory() {
     applyScrollOffset();
     requestAnimationFrame(applyScrollOffset);
   } catch (err) {
+    if (epoch !== switchEpoch) return;
     showToast(err.message, true);
     await fetchLatestScreen(active.id);
   } finally {
-    loadingHistory = false;
-    if (el.btnLoadMore) {
-      el.btnLoadMore.textContent = "↑ 上滑或点击加载更早记录";
+    if (epoch === switchEpoch) {
+      loadingHistory = false;
+      if (el.btnLoadMore) {
+        el.btnLoadMore.textContent = "↑ 上滑或点击加载更早记录";
+      }
     }
   }
 }
 
 async function sendMessage() {
+  const inst = currentInstance();
   const active = currentTab();
-  if (!active) return;
+  if (!inst || !active) return;
+  const instKey = inst.key;
+  const scopeKey = tabScopeKey(active.id, instKey);
   const text = el.msgInput.value;
-  const synced = syncedByTab[active.id] || "";
+  const synced = syncedByKey[scopeKey] || "";
 
   if (shouldStreamTab(active) || synced.length > 0) {
     if (!text && !synced) return;
@@ -645,48 +1134,61 @@ async function sendMessage() {
   }
 
   if (!text.trim()) return;
+  const epoch = switchEpoch;
   el.btnSend.disabled = true;
   try {
     const delivery = state.inputMode === "now" ? "now" : "queue";
     await apiRequest(`/tabs/${encodeURIComponent(active.id)}/messages`, {
       method: "POST",
+      instance: inst,
       body: { text, delivery },
     });
+    inputByKey[scopeKey] = "";
+    syncedByKey[scopeKey] = "";
+    delete voiceDraftByKey[scopeKey];
+    if (epoch !== switchEpoch) return;
     el.msgInput.value = "";
-    inputByTab[active.id] = "";
-    syncedByTab[active.id] = "";
-    delete voiceDraftByTab[active.id];
     autoResizeInput();
     stickToBottom = true;
     saveState();
     showToast("已发送");
-    setTimeout(() => fetchLatestScreen(active.id), 300);
-    setTimeout(() => fetchTabs(), 900);
+    setTimeout(() => {
+      if (epoch === switchEpoch) fetchLatestScreen(active.id);
+    }, 300);
+    setTimeout(() => {
+      if (epoch === switchEpoch) fetchTabs();
+    }, 900);
   } catch (err) {
+    if (epoch !== switchEpoch) return;
     showToast(err.message, true);
     await fetchTabs();
   } finally {
-    renderTabs();
+    if (epoch === switchEpoch) renderTabs();
   }
 }
 
 async function sendKey(keyName) {
+  const inst = currentInstance();
   const active = currentTab();
-  if (!active) return;
+  if (!inst || !active) return;
   if (!active.writable) {
     showToast("当前会话不可写入", true);
     return;
   }
+  const epoch = switchEpoch;
+  const scopeKey = tabScopeKey(active.id, inst.key);
   if (navigator.vibrate) navigator.vibrate(10);
   try {
     await apiRequest(`/tabs/${encodeURIComponent(active.id)}/keys`, {
       method: "POST",
+      instance: inst,
       body: { keys: [keyName] },
     });
+    if (epoch !== switchEpoch) return;
     if (["Enter", "Ctrl+C"].includes(keyName)) {
-      syncedByTab[active.id] = "";
-      inputByTab[active.id] = "";
-      delete voiceDraftByTab[active.id];
+      syncedByKey[scopeKey] = "";
+      inputByKey[scopeKey] = "";
+      delete voiceDraftByKey[scopeKey];
       el.msgInput.value = "";
       autoResizeInput();
     } else if (keyName === "Backspace") {
@@ -694,62 +1196,65 @@ async function sendKey(keyName) {
       chars.pop();
       const next = chars.join("");
       el.msgInput.value = next;
-      inputByTab[active.id] = next;
-      syncedByTab[active.id] = next;
+      inputByKey[scopeKey] = next;
+      syncedByKey[scopeKey] = next;
       autoResizeInput();
     }
     stickToBottom = true;
-    setTimeout(() => fetchLatestScreen(active.id), 100);
-    setTimeout(() => fetchTabs(), 600);
+    setTimeout(() => {
+      if (epoch === switchEpoch) fetchLatestScreen(active.id);
+    }, 100);
+    setTimeout(() => {
+      if (epoch === switchEpoch) fetchTabs();
+    }, 600);
   } catch (err) {
-    showToast(err.message, true);
+    if (epoch === switchEpoch) showToast(err.message, true);
   }
 }
 
 function connectWebSocket() {
-  clearTimeout(wsReconnectTimer);
-  if (ws) {
-    try {
-      ws.onclose = null;
-      ws.close();
-    } catch {
-      // Ignore
-    }
-    ws = null;
-  }
-  if (!state.token) {
-    setConnectionStatus("offline", "未配置 Token");
+  disconnectWebSocket();
+  const inst = currentInstance();
+  if (!inst || !inst.token) {
+    setConnectionStatus("offline", "未配置实例", "");
     return;
   }
+  const epoch = switchEpoch;
+  const instKey = inst.key;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const id = state.instanceId.trim();
+  const id = (inst.instanceId || "").trim();
   // 相对路径解析，配合 /、/otty 或反代前缀均可
   const wsPath = id ? `i/${encodeURIComponent(id)}/ws` : "ws/client";
   const wsUrl = new URL(wsPath, location.href);
   wsUrl.protocol = proto;
-  wsUrl.searchParams.set("token", state.token);
+  wsUrl.searchParams.set("token", inst.token);
   const url = wsUrl.toString();
 
+  let socket;
   try {
-    ws = new WebSocket(url);
+    socket = new WebSocket(url);
+    ws = socket;
   } catch {
     return;
   }
 
-  ws.onopen = () => {
-    setConnectionStatus("online", "实时已连接");
+  socket.onopen = () => {
+    if (epoch !== switchEpoch || socket !== ws) return;
+    setConnectionStatus("online", "实时已连接", instKey);
   };
 
-  ws.onmessage = (event) => {
+  socket.onmessage = (event) => {
+    if (epoch !== switchEpoch || socket !== ws) return;
     try {
       const msg = JSON.parse(event.data);
+      const cache = ensureInstanceCache(instKey);
       if (msg.type === "connected" && Array.isArray(msg.tabs)) {
-        state.tabs = msg.tabs;
+        cache.tabs = msg.tabs;
         renderTabs();
         renderScreen();
       } else if (msg.type === "event" && msg.event === "tabs.updated" && Array.isArray(msg.tabs)) {
         const prevActive = currentTab();
-        state.tabs = msg.tabs;
+        cache.tabs = msg.tabs;
         const nextActive = currentTab();
         renderTabs();
         if (
@@ -761,10 +1266,10 @@ function connectWebSocket() {
           fetchLatestScreen(nextActive.id);
         }
       } else if (msg.type === "event" && msg.event === "agent.offline") {
-        setConnectionStatus("offline", "本地电脑离线");
-        showToast("本地 Otty 已断开", true);
+        setConnectionStatus("offline", "本地电脑离线", instKey);
+        showToast(`${inst.name} 已断开`, true);
       } else if (msg.type === "event" && msg.event === "agent.online") {
-        setConnectionStatus("online", "实时已连接");
+        setConnectionStatus("online", "实时已连接", instKey);
         fetchTabs();
       }
     } catch {
@@ -772,10 +1277,13 @@ function connectWebSocket() {
     }
   };
 
-  ws.onclose = () => {
-    ws = null;
-    if (state.token) {
-      wsReconnectTimer = setTimeout(connectWebSocket, 3500);
+  socket.onclose = () => {
+    if (socket === ws) ws = null;
+    if (epoch !== switchEpoch) return;
+    if (activeToken()) {
+      wsReconnectTimer = setTimeout(() => {
+        if (epoch === switchEpoch) connectWebSocket();
+      }, 3500);
     }
   };
 }
@@ -783,7 +1291,7 @@ function connectWebSocket() {
 function startBackgroundLoop() {
   clearInterval(pollTimer);
   pollTimer = setInterval(() => {
-    if (document.hidden || !state.token || streamInFlight || loadingHistory || !stickToBottom) return;
+    if (document.hidden || !activeToken() || streamInFlight || loadingHistory || !stickToBottom) return;
     const active = currentTab();
     if (!active) return;
     if (
@@ -813,11 +1321,140 @@ function openDrawerTabs() {
 }
 
 function openSettingsModal() {
-  el.inputToken.value = state.token;
-  el.inputInstance.value = state.instanceId;
   applyDisplayPrefs();
+  renderInstanceManageList();
   refreshPushUiState();
   el.modalSettings.classList.remove("hidden");
+}
+
+function openInstanceModal(editKey = "") {
+  editingInstanceKey = editKey || "";
+  const existing = editingInstanceKey ? getInstanceByKey(editingInstanceKey) : null;
+  if (el.modalInstanceTitle) {
+    el.modalInstanceTitle.textContent = existing ? "编辑电脑实例" : "添加电脑实例";
+  }
+  el.inputInstName.value = existing ? existing.name : "";
+  el.inputInstToken.value = existing ? existing.token : "";
+  el.inputInstId.value = existing ? existing.instanceId : "";
+  el.btnDeleteInstance?.classList.toggle("hidden", !existing);
+  el.btnSaveInstance.textContent = existing ? "保存" : "添加并连接";
+  el.modalInstance.classList.remove("hidden");
+}
+
+function saveInstanceFromModal() {
+  const token = el.inputInstToken.value.trim();
+  const instanceId = el.inputInstId.value.trim();
+  const rawName = el.inputInstName.value.trim();
+  if (!token) {
+    showToast("请粘贴实例长 Token", true);
+    el.inputInstToken.focus();
+    return;
+  }
+
+  let targetKey = "";
+  if (editingInstanceKey) {
+    const existing = getInstanceByKey(editingInstanceKey);
+    if (!existing) return;
+    const duplicate = state.instances.find(
+      (item) => item.key !== existing.key && item.token === token
+    );
+    if (duplicate) {
+      showToast(`该 Token 已存在于实例「${duplicate.name}」`, true);
+      return;
+    }
+    const tokenChanged = existing.token !== token || existing.instanceId !== instanceId;
+    existing.name = rawName || instanceId || existing.name;
+    existing.token = token;
+    existing.instanceId = instanceId;
+    targetKey = existing.key;
+    saveConfig();
+    el.modalInstance.classList.add("hidden");
+    renderInstances();
+    renderInstanceManageList();
+    renderTabs();
+    if (existing.key === state.activeInstanceKey) {
+      if (tokenChanged) {
+        switchInstance(existing.key, { silent: true });
+      }
+      showToast(`已更新「${existing.name}」`);
+    } else {
+      showToast(`已保存「${existing.name}」`);
+    }
+    return;
+  }
+
+  // 新增模式：若相同 Token 已存在，更新备注并直接切换过去
+  const dup = state.instances.find((item) => item.token === token);
+  if (dup) {
+    if (rawName) dup.name = rawName;
+    if (instanceId) dup.instanceId = instanceId;
+    targetKey = dup.key;
+  } else {
+    const created = normalizeInstance(
+      {
+        name: rawName || instanceId || `电脑 ${state.instances.length + 1}`,
+        token,
+        instanceId,
+      },
+      state.instances.length + 1
+    );
+    state.instances.push(created);
+    targetKey = created.key;
+  }
+
+  saveConfig();
+  el.modalInstance.classList.add("hidden");
+  el.modalSettings.classList.add("hidden");
+  switchInstance(targetKey);
+}
+
+function deleteInstanceByKey(key) {
+  const inst = getInstanceByKey(key);
+  if (!inst) return;
+  if (!confirm(`确定删除实例「${inst.name}」吗？（不会影响本地电脑运行）`)) return;
+
+  const wasActive = inst.key === state.activeInstanceKey;
+  state.instances = state.instances.filter((item) => item.key !== key);
+  delete state.cacheByInstance[key];
+  delete connModeByInstance[key];
+  if (state.pushBoundInstanceKey === key) {
+    state.pushBoundInstanceKey = "";
+  }
+  const prefix = `${key}:`;
+  [inputByKey, syncedByKey, voiceDraftByKey].forEach((store) => {
+    Object.keys(store).forEach((k) => {
+      if (k.startsWith(prefix)) delete store[k];
+    });
+  });
+
+  el.modalInstance.classList.add("hidden");
+  if (wasActive) {
+    const nextKey = state.instances[0]?.key || "";
+    switchInstance(nextKey, { silent: true });
+  } else {
+    saveState();
+    renderInstances();
+    renderInstanceManageList();
+    renderTabs();
+  }
+  showToast(`已删除「${inst.name}」`);
+}
+
+function copyInstanceShareLink(inst) {
+  if (!inst?.token) return;
+  const params = new URLSearchParams();
+  params.set("token", inst.token);
+  if (inst.instanceId) params.set("instance", inst.instanceId);
+  if (inst.name) params.set("name", inst.name);
+  const url = `${location.origin}${location.pathname}#${params.toString()}`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard
+      .writeText(url)
+      .then(() => showToast(`已复制「${inst.name}」导入链接`))
+      .catch(() => showToast("复制失败，请手动复制 Token", true));
+  } else {
+    showToast("当前浏览器不支持自动复制", true);
+  }
 }
 
 function urlBase64ToUint8Array(base64String) {
@@ -831,7 +1468,16 @@ function urlBase64ToUint8Array(base64String) {
   return outputArray;
 }
 
+function uint8ArrayEquals(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 let pushSubscribed = false;
+let pushBoundElsewhere = false;
 
 function setPushHint(text, kind = "") {
   if (!el.pushStatusHint) return;
@@ -862,6 +1508,7 @@ async function refreshPushUiState() {
   if (!el.btnPushToggle) return;
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
     pushSubscribed = false;
+    pushBoundElsewhere = false;
     el.btnPushToggle.classList.remove("active");
     el.btnPushToggle.textContent = "🔕 开启空闲通知";
     setPushHint(
@@ -869,6 +1516,7 @@ async function refreshPushUiState() {
     );
     return;
   }
+  const inst = currentInstance();
   let localSub = null;
   try {
     const reg = await ensureServiceWorkerReady();
@@ -878,30 +1526,54 @@ async function refreshPushUiState() {
   } catch {
     // Ignore
   }
-  let serverEnabled = false;
-  if (state.token) {
+  let serverStatus = null;
+  if (inst?.token) {
     try {
-      const st = await apiRequest("/push/status");
-      serverEnabled = Boolean(st?.enabled);
+      serverStatus = await apiRequest("/push/status", { instance: inst });
     } catch {
       // Ignore
     }
   }
-  pushSubscribed = Boolean(localSub && serverEnabled);
+
+  let keyMatches = true;
+  if (localSub?.options?.applicationServerKey && serverStatus?.publicKey) {
+    try {
+      const localKey = new Uint8Array(localSub.options.applicationServerKey);
+      const serverKey = urlBase64ToUint8Array(serverStatus.publicKey);
+      keyMatches = uint8ArrayEquals(localKey, serverKey);
+    } catch {
+      keyMatches = true;
+    }
+  }
+
+  pushBoundElsewhere = Boolean(localSub && serverStatus?.publicKey && !keyMatches);
+  pushSubscribed = Boolean(localSub && serverStatus?.enabled && keyMatches);
+
   el.btnPushToggle.classList.toggle("active", pushSubscribed);
-  el.btnPushToggle.textContent = pushSubscribed ? "🔔 已开启空闲通知" : "🔕 开启空闲通知";
-  setPushHint(
-    pushSubscribed
-      ? "✅ 已开启：当任意 Agent 从忙碌变为空闲（或等待确认）时将推送通知。"
-      : "点击上方「开启空闲通知」授权系统通知权限。",
-    pushSubscribed ? "ok" : ""
-  );
+  if (pushSubscribed) {
+    el.btnPushToggle.textContent = "🔔 已开启空闲通知";
+    setPushHint(
+      `✅ 已为「${inst?.name || "当前实例"}」开启：当 Agent 从忙碌变为空闲（或等待确认）时将推送通知。`,
+      "ok"
+    );
+  } else if (pushBoundElsewhere) {
+    const boundInst = getInstanceByKey(state.pushBoundInstanceKey);
+    const boundLabel = boundInst ? `「${boundInst.name}」` : "其他实例";
+    el.btnPushToggle.textContent = "🔁 切换通知到此实例";
+    setPushHint(
+      `当前浏览器的推送通知已绑定到${boundLabel}（单域名浏览器仅支持一个推送密钥），点击上方按钮可切换到「${inst?.name || "当前实例"}」。`
+    );
+  } else {
+    el.btnPushToggle.textContent = "🔕 开启空闲通知";
+    setPushHint("点击上方「开启空闲通知」授权系统通知权限。");
+  }
 }
 
 async function togglePushNotifications() {
-  if (!state.token) {
-    setPushHint("请先在下方填写并保存实例 Token", "error");
-    showToast("请先配置并保存实例 Token", true);
+  const inst = currentInstance();
+  if (!inst || !inst.token) {
+    setPushHint("请先在下方添加电脑实例并配置 Token", "error");
+    showToast("请先添加电脑实例", true);
     return;
   }
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
@@ -936,14 +1608,23 @@ async function togglePushNotifications() {
       if (existing) {
         await existing.unsubscribe().catch(() => {});
       }
-      await apiRequest("/push/unsubscribe", { method: "POST", body: { endpoint: ep } });
+      await apiRequest("/push/unsubscribe", {
+        method: "POST",
+        instance: inst,
+        body: { endpoint: ep },
+      });
       pushSubscribed = false;
+      pushBoundElsewhere = false;
+      if (state.pushBoundInstanceKey === inst.key) {
+        state.pushBoundInstanceKey = "";
+        saveConfig();
+      }
       setPushHint("已关闭空闲消息推送。");
       showToast("已关闭空闲消息推送");
       return;
     }
 
-    const st = await apiRequest("/push/status");
+    const st = await apiRequest("/push/status", { instance: inst });
     if (!st?.publicKey) {
       throw new Error("未获取到服务端 VAPID 公钥（请确认本地 Otty Server 在线）");
     }
@@ -956,33 +1637,42 @@ async function togglePushNotifications() {
     });
     await apiRequest("/push/subscribe", {
       method: "POST",
+      instance: inst,
       body: sub.toJSON(),
     });
     pushSubscribed = true;
-    setPushHint("✅ 已开启：当任意 Agent 从忙碌变为空闲时将推送通知。", "ok");
-    showToast("✅ 已开启空闲推送通知");
+    pushBoundElsewhere = false;
+    state.pushBoundInstanceKey = inst.key;
+    saveConfig();
+    setPushHint(`✅ 已为「${inst.name}」开启：当 Agent 从忙碌变为空闲时将推送通知。`, "ok");
+    showToast(`✅ 已为「${inst.name}」开启空闲推送`);
   } catch (err) {
     setPushHint(`开启通知失败：${err.message}`, "error");
     showToast(`开启通知失败：${err.message}`, true);
   } finally {
     el.btnPushToggle.disabled = false;
     el.btnPushToggle.classList.toggle("active", pushSubscribed);
-    el.btnPushToggle.textContent = pushSubscribed ? "🔔 已开启空闲通知" : "🔕 开启空闲通知";
+    el.btnPushToggle.textContent = pushSubscribed
+      ? "🔔 已开启空闲通知"
+      : pushBoundElsewhere
+        ? "🔁 切换通知到此实例"
+        : "🔕 开启空闲通知";
   }
 }
 
 async function sendTestPushNotification() {
-  if (!state.token) {
-    showToast("请先配置 Token", true);
+  const inst = currentInstance();
+  if (!inst || !inst.token) {
+    showToast("请先添加电脑实例", true);
     return;
   }
   if (!pushSubscribed) {
-    showToast("请先点击左侧「开启空闲通知」", true);
+    showToast("请先点击左侧开启当前实例的空闲通知", true);
     return;
   }
   el.btnPushTest.disabled = true;
   try {
-    await apiRequest("/push/test", { method: "POST", body: {} });
+    await apiRequest("/push/test", { method: "POST", instance: inst, body: {} });
     showToast("已发送测试通知");
   } catch (err) {
     showToast(`发送测试通知失败：${err.message}`, true);
@@ -992,13 +1682,19 @@ async function sendTestPushNotification() {
 }
 
 function openNewTabModal() {
+  const inst = currentInstance();
+  if (!inst || !inst.token) {
+    openInstanceModal();
+    return;
+  }
   el.drawerTabs.classList.remove("drawer-open");
   const active = currentTab();
-  if (!el.inputCwd.value && (active?.cwd || state.recentCwds[0])) {
-    el.inputCwd.value = active?.cwd || state.recentCwds[0] || "";
+  const recent = inst.recentCwds || [];
+  if (!el.inputCwd.value && (active?.cwd || recent[0])) {
+    el.inputCwd.value = active?.cwd || recent[0] || "";
   }
   el.recentCwds.innerHTML = "";
-  state.recentCwds.slice(0, 5).forEach((cwd) => {
+  recent.slice(0, 5).forEach((cwd) => {
     const chip = document.createElement("button");
     chip.type = "button";
     chip.className = "chip-btn";
@@ -1015,14 +1711,20 @@ function openNewTabModal() {
 el.btnOpenDrawer.addEventListener("click", openDrawerTabs);
 el.headerCenter.addEventListener("click", openDrawerTabs);
 el.btnSettings.addEventListener("click", openSettingsModal);
-el.btnEmptySetup.addEventListener("click", openSettingsModal);
+el.btnEmptySetup.addEventListener("click", () => openInstanceModal());
+el.btnAddInstance?.addEventListener("click", () => openInstanceModal());
+el.btnSettingsAddInstance?.addEventListener("click", () => openInstanceModal());
+el.btnSaveInstance?.addEventListener("click", saveInstanceFromModal);
+el.btnDeleteInstance?.addEventListener("click", () => {
+  if (editingInstanceKey) deleteInstanceByKey(editingInstanceKey);
+});
 el.btnNewTab.addEventListener("click", openNewTabModal);
 
 el.drawerTabs.addEventListener("click", (e) => {
   if (e.target === el.drawerTabs) el.drawerTabs.classList.remove("drawer-open");
 });
 
-[el.modalNewTab, el.modalSettings].forEach((backdrop) => {
+[el.modalNewTab, el.modalSettings, el.modalInstance].filter(Boolean).forEach((backdrop) => {
   backdrop.addEventListener("click", (e) => {
     if (e.target === backdrop) backdrop.classList.add("hidden");
   });
@@ -1037,24 +1739,15 @@ document.querySelectorAll("[data-close]").forEach((btn) => {
 el.btnToggleKeys.addEventListener("click", () => {
   state.keypadOpen = !state.keypadOpen;
   renderTabs();
-  saveState();
+  saveConfig();
 });
 
 el.fontsizeGroup.querySelectorAll(".seg-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     state.fontSize = Number(btn.dataset.size) || 12;
     applyDisplayPrefs();
-    saveState();
+    saveConfig();
   });
-});
-
-el.btnSaveSettings.addEventListener("click", async () => {
-  state.token = el.inputToken.value.trim();
-  state.instanceId = el.inputInstance.value.trim();
-  saveState();
-  el.modalSettings.classList.add("hidden");
-  connectWebSocket();
-  await fetchTabs();
 });
 
 document.querySelectorAll("[data-cmd]").forEach((btn) => {
@@ -1066,6 +1759,8 @@ document.querySelectorAll("[data-cmd]").forEach((btn) => {
 });
 
 el.btnCreateTab.addEventListener("click", async () => {
+  const inst = currentInstance();
+  if (!inst) return;
   const cwd = el.inputCwd.value.trim();
   const command = el.inputCommand.value.trim();
   const title = el.inputTitle.value.trim();
@@ -1073,20 +1768,23 @@ el.btnCreateTab.addEventListener("click", async () => {
     showToast("请填写宿主机目录路径 cwd", true);
     return;
   }
+  const epoch = switchEpoch;
   el.btnCreateTab.disabled = true;
   try {
     const body = { cwd };
     if (command) body.command = command;
     if (title) body.title = title;
-    const created = await apiRequest("/tabs", { method: "POST", body });
-    if (!state.recentCwds.includes(cwd)) state.recentCwds.unshift(cwd);
+    const created = await apiRequest("/tabs", { method: "POST", instance: inst, body });
+    if (!inst.recentCwds.includes(cwd)) inst.recentCwds.unshift(cwd);
+    inst.recentCwds = inst.recentCwds.slice(0, 6);
+    if (epoch !== switchEpoch) return;
     el.modalNewTab.classList.add("hidden");
     el.inputTitle.value = "";
-    state.activeTabId = created.id;
+    inst.activeTabId = created.id;
     await fetchTabs();
     showToast("已启动新会话");
   } catch (err) {
-    showToast(err.message, true);
+    if (epoch === switchEpoch) showToast(err.message, true);
   } finally {
     el.btnCreateTab.disabled = false;
   }
@@ -1160,8 +1858,8 @@ el.viewport.addEventListener("scroll", () => {
   const wasStuck = stickToBottom;
   stickToBottom = isNearBottom();
   el.btnScrollBottom.classList.toggle("hidden", stickToBottom);
-  if (stickToBottom && !wasStuck && !scrollingUp && state.activeTabId) {
-    fetchLatestScreen(state.activeTabId);
+  if (stickToBottom && !wasStuck && !scrollingUp && activeTabId()) {
+    fetchLatestScreen(activeTabId());
     return;
   }
   if (currentTop <= 140 && (scrollingUp || !stickToBottom)) {
@@ -1213,7 +1911,7 @@ el.viewport.addEventListener(
 
 el.btnScrollBottom.addEventListener("click", () => {
   scrollToBottom();
-  if (state.activeTabId) fetchLatestScreen(state.activeTabId);
+  if (activeTabId()) fetchLatestScreen(activeTabId());
 });
 
 el.keyBar.querySelectorAll("[data-key]").forEach((btn) => {
@@ -1241,18 +1939,21 @@ el.msgInput.addEventListener("compositionstart", () => {
 
 el.msgInput.addEventListener("compositionend", () => {
   isComposing = false;
-  if (state.activeTabId) {
-    inputByTab[state.activeTabId] = el.msgInput.value;
+  const tabId = activeTabId();
+  if (tabId) {
+    inputByKey[tabScopeKey(tabId)] = el.msgInput.value;
   }
   scheduleStreamSync(true);
 });
 
 el.msgInput.addEventListener("input", () => {
   autoResizeInput();
-  if (state.activeTabId) {
-    inputByTab[state.activeTabId] = el.msgInput.value;
+  const tabId = activeTabId();
+  if (tabId) {
+    const scopeKey = tabScopeKey(tabId);
+    inputByKey[scopeKey] = el.msgInput.value;
     // 清空语音草稿后恢复实时流式同步
-    if (!el.msgInput.value) delete voiceDraftByTab[state.activeTabId];
+    if (!el.msgInput.value) delete voiceDraftByKey[scopeKey];
   }
   scheduleStreamSync(false);
 });
@@ -1275,29 +1976,44 @@ el.msgInput.addEventListener("keydown", (e) => {
 el.btnSend.addEventListener("click", sendMessage);
 
 // ---------------------------------------------------------------------------
-// 语音输入：直接长按输入框 → 自动弹出语音浮层开始录音 → 松手识别填入输入框
+// 语音输入：独立麦克风按钮触发，彻底避免与输入框原生复制/粘贴/选词手势冲突
+// 支持两种方式：
+// 1. 按住说话：按下立即录音，上滑取消，松手识别填入输入框
+// 2. 轻点免持：轻点一下进入连续录音，说完点击「完成识别」或再点麦克风结束
 // 录音在浏览器内编码为 16kHz 单声道 WAV，经鉴权的 /api/v1/asr 接口识别
 // ---------------------------------------------------------------------------
 const VOICE_SAMPLE_RATE = 16000;
 const VOICE_MAX_MS = 60000;
-const VOICE_MIN_MS = 500;
+const VOICE_MIN_MS = 400;
+const VOICE_TAP_MS = 280;
+const VOICE_TAP_MOVE_PX = 20;
 const VOICE_CANCEL_DISTANCE = 60;
-const LONG_PRESS_MS = 300;
-const MOVE_SLOP_PX = 14;
+const VOICE_PERM_DELAY_MS = 1500;
 
 let voiceRec = null;
 let voicePress = null;
-let holdCandidate = null;
 
 function updateVoiceUi(phase) {
   el.composerPill.classList.remove("recording", "cancel");
-  el.voiceOverlay.classList.remove("cancel");
+  el.btnVoice?.classList.remove("recording", "cancel");
+  el.voiceOverlay.classList.remove("cancel", "hands-free");
+  el.voiceActions?.classList.add("hidden");
+
   if (phase === "recording") {
     el.composerPill.classList.add("recording");
+    el.btnVoice?.classList.add("recording");
     el.voiceHint.textContent = "松开 识别，上滑 取消";
+    el.voiceOverlay.classList.remove("hidden");
+  } else if (phase === "hands-free") {
+    el.composerPill.classList.add("recording");
+    el.btnVoice?.classList.add("recording");
+    el.voiceHint.textContent = "免持录音中，说完点击完成";
+    el.voiceOverlay.classList.add("hands-free");
+    el.voiceActions?.classList.remove("hidden");
     el.voiceOverlay.classList.remove("hidden");
   } else if (phase === "cancel") {
     el.composerPill.classList.add("cancel");
+    el.btnVoice?.classList.add("cancel");
     el.voiceHint.textContent = "松开手指，取消发送";
     el.voiceOverlay.classList.add("cancel");
     el.voiceOverlay.classList.remove("hidden");
@@ -1423,17 +2139,27 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-function applyVoiceResult(tabId, text) {
-  const base = tabId === state.activeTabId ? el.msgInput.value : inputByTab[tabId] || "";
+function applyVoiceResult(instKey, tabId, text) {
+  const scopeKey = tabScopeKey(tabId, instKey);
+  const isCurrentTarget = instKey === state.activeInstanceKey && tabId === activeTabId();
+  const base = isCurrentTarget ? el.msgInput.value : inputByKey[scopeKey] || "";
   const joiner = base && !/\s$/.test(base) ? " " : "";
   const next = base + joiner + text;
-  voiceDraftByTab[tabId] = true;
-  inputByTab[tabId] = next;
-  if (tabId === state.activeTabId) {
+  voiceDraftByKey[scopeKey] = true;
+  inputByKey[scopeKey] = next;
+  if (isCurrentTarget) {
     el.msgInput.value = next;
     autoResizeInput();
     el.msgInput.focus();
   }
+}
+
+function abortActiveVoice() {
+  voicePress = null;
+  const rec = voiceRec;
+  voiceRec = null;
+  if (rec) stopVoiceRecording(rec);
+  updateVoiceUi("idle");
 }
 
 async function finishVoice(cancelled) {
@@ -1458,7 +2184,9 @@ async function finishVoice(cancelled) {
     return;
   }
 
-  const tabId = press?.tabId || state.activeTabId;
+  const instKey = press?.instanceKey || state.activeInstanceKey;
+  const inst = getInstanceByKey(instKey);
+  const tabId = press?.tabId || activeTabId();
   voiceTranscribing = true;
   updateVoiceUi("idle");
   renderTabs();
@@ -1467,13 +2195,14 @@ async function finishVoice(cancelled) {
     const wav = encodeWav(samples, VOICE_SAMPLE_RATE);
     const result = await apiRequest("/asr", {
       method: "POST",
+      instance: inst,
       body: { audio: bytesToBase64(wav), format: "wav", sample_rate: VOICE_SAMPLE_RATE },
     });
     const text = (result?.text || "").trim();
     if (!text) {
       showToast("没有识别到内容，请再说一次", true);
     } else {
-      applyVoiceResult(tabId, text);
+      applyVoiceResult(instKey, tabId, text);
       showToast("识别完成，可修改后发送");
     }
   } catch (err) {
@@ -1484,41 +2213,7 @@ async function finishVoice(cancelled) {
   }
 }
 
-function clearHoldCandidate() {
-  if (holdCandidate) {
-    clearTimeout(holdCandidate.timer);
-    holdCandidate = null;
-  }
-}
-
-async function triggerLongPressVoice(startY, tabId) {
-  if (voiceRec || voicePress || voiceTranscribing) return;
-  clearTimeout(streamTimer);
-  try {
-    window.getSelection()?.removeAllRanges();
-    el.msgInput.blur();
-  } catch {
-    // Ignore
-  }
-  const press = { startY, cancel: false, released: false, tabId };
-  voicePress = press;
-  updateVoiceUi("recording");
-  el.voiceTimer.textContent = "0:00";
-  if (navigator.vibrate) navigator.vibrate(18);
-
-  const rec = await startVoiceRecording();
-  if (!rec) {
-    voicePress = null;
-    updateVoiceUi("idle");
-    return;
-  }
-  if (press.released || voicePress !== press) {
-    stopVoiceRecording(rec);
-    updateVoiceUi("idle");
-    showToast("麦克风已就绪，请重新长按输入框说话");
-    return;
-  }
-  voiceRec = rec;
+function attachVoiceRecTimer(rec) {
   rec.timer = setInterval(() => {
     const elapsed = Date.now() - rec.startedAt;
     el.voiceTimer.textContent = formatVoiceTime(elapsed);
@@ -1529,73 +2224,203 @@ async function triggerLongPressVoice(startY, tabId) {
   }, 200);
 }
 
-el.msgInput.addEventListener("contextmenu", (e) => {
-  if (holdCandidate || voicePress || voiceRec) {
+async function beginVoiceSession(e) {
+  const inst = currentInstance();
+  const active = currentTab();
+  if (!inst || !active || !active.writable || active.agent_state === "awaiting") return;
+  if (voiceRec || voicePress || voiceTranscribing) return;
+
+  clearTimeout(streamTimer);
+  try {
+    el.msgInput.blur();
+  } catch {
+    // Ignore
+  }
+
+  const press = {
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    downAt: Date.now(),
+    cancel: false,
+    handsFree: false,
+    released: false,
+    instanceKey: inst.key,
+    tabId: active.id,
+  };
+  voicePress = press;
+  updateVoiceUi("recording");
+  el.voiceTimer.textContent = "0:00";
+  if (navigator.vibrate) navigator.vibrate(15);
+
+  const rec = await startVoiceRecording();
+  if (!rec) {
+    if (voicePress === press) {
+      voicePress = null;
+      updateVoiceUi("idle");
+    }
+    return;
+  }
+  if (voicePress !== press) {
+    stopVoiceRecording(rec);
+    return;
+  }
+  if (press.released) {
+    // 若首次请求麦克风权限弹框耗时过长，避免后台静默录音
+    if (press.handsFree && !press.cancel && Date.now() - press.downAt <= VOICE_PERM_DELAY_MS) {
+      voiceRec = rec;
+      attachVoiceRecTimer(rec);
+      updateVoiceUi("hands-free");
+      return;
+    }
+    stopVoiceRecording(rec);
+    voicePress = null;
+    updateVoiceUi("idle");
+    if (!press.cancel) {
+      showToast("麦克风已就绪，请再次按住或轻点麦克风说话");
+    }
+    return;
+  }
+  voiceRec = rec;
+  attachVoiceRecTimer(rec);
+}
+
+if (el.btnVoice) {
+  el.btnVoice.addEventListener("contextmenu", (e) => {
     e.preventDefault();
+  });
+
+  el.btnVoice.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+
+    // 免持录音中再次点击麦克风按钮 → 结束并识别
+    if (voicePress?.handsFree) {
+      if (voiceRec) {
+        finishVoice(false);
+      } else {
+        voicePress = null;
+        updateVoiceUi("idle");
+      }
+      return;
+    }
+
+    try {
+      el.btnVoice.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore pointer capture errors
+    }
+    beginVoiceSession(e);
+  });
+}
+
+el.btnVoiceCancel?.addEventListener("click", () => {
+  if (!voicePress && !voiceRec) return;
+  if (voiceRec) {
+    finishVoice(true);
+  } else {
+    voicePress = null;
+    updateVoiceUi("idle");
+    showToast("已取消语音输入");
   }
 });
 
-el.msgInput.addEventListener("pointerdown", (e) => {
-  if (e.button !== undefined && e.button !== 0) return;
-  const active = currentTab();
-  if (!active || !active.writable || active.agent_state === "awaiting") return;
-  if (voiceRec || voicePress || voiceTranscribing) return;
-
-  clearHoldCandidate();
-  const startX = e.clientX;
-  const startY = e.clientY;
-  const tabId = active.id;
-  const timer = setTimeout(() => {
-    holdCandidate = null;
-    triggerLongPressVoice(startY, tabId);
-  }, LONG_PRESS_MS);
-  holdCandidate = { startX, startY, timer };
+el.btnVoiceDone?.addEventListener("click", () => {
+  if (!voicePress && !voiceRec) return;
+  if (voiceRec) {
+    finishVoice(false);
+  } else {
+    voicePress = null;
+    updateVoiceUi("idle");
+  }
 });
 
 window.addEventListener(
   "pointermove",
   (e) => {
-    if (holdCandidate) {
-      const dx = Math.abs(e.clientX - holdCandidate.startX);
-      const dy = Math.abs(e.clientY - holdCandidate.startY);
-      if (dx > MOVE_SLOP_PX || dy > MOVE_SLOP_PX) {
-        clearHoldCandidate();
-      }
-      return;
-    }
     const press = voicePress;
-    if (!press) return;
+    if (!press || press.handsFree || e.pointerId !== press.pointerId) return;
     const shouldCancel = press.startY - e.clientY > VOICE_CANCEL_DISTANCE;
     if (shouldCancel !== press.cancel) {
       press.cancel = shouldCancel;
       updateVoiceUi(shouldCancel ? "cancel" : "recording");
+      if (shouldCancel && navigator.vibrate) navigator.vibrate(10);
     }
   },
   { passive: true }
 );
 
-function handleVoicePointerEnd(cancelled) {
-  if (holdCandidate) {
-    clearHoldCandidate();
-  }
+function handleVoicePointerEnd(e, cancelled) {
   const press = voicePress;
-  if (!press) return;
+  if (!press || press.handsFree) return;
+  if (e && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+
+  try {
+    if (e?.pointerId !== undefined && el.btnVoice?.hasPointerCapture?.(e.pointerId)) {
+      el.btnVoice.releasePointerCapture(e.pointerId);
+    }
+  } catch {
+    // Ignore
+  }
+
   press.released = true;
+  const heldMs = Date.now() - press.downAt;
+  const movedDist = e
+    ? Math.hypot((e.clientX ?? press.startX) - press.startX, (e.clientY ?? press.startY) - press.startY)
+    : 0;
+
+  if (cancelled || press.cancel) {
+    if (!voiceRec) {
+      voicePress = null;
+      updateVoiceUi("idle");
+      showToast("已取消语音输入");
+      return;
+    }
+    finishVoice(true);
+    return;
+  }
+
+  // 轻点（< 280ms 且无明显滑动）→ 自动切入免持连续录音模式
+  if (heldMs < VOICE_TAP_MS && movedDist < VOICE_TAP_MOVE_PX) {
+    press.handsFree = true;
+    updateVoiceUi("hands-free");
+    return;
+  }
+
+  // 按住后松手 → 结束并识别（若麦克风尚未就绪则等待其返回后提示重试）
   if (!voiceRec) {
-    voicePress = null;
     updateVoiceUi("idle");
     return;
   }
-  finishVoice(cancelled ? true : press.cancel);
+  finishVoice(false);
 }
 
-window.addEventListener("pointerup", () => handleVoicePointerEnd(false));
-window.addEventListener("pointercancel", () => handleVoicePointerEnd(true));
-window.addEventListener("touchend", () => handleVoicePointerEnd(false), { passive: true });
-window.addEventListener("touchcancel", () => handleVoicePointerEnd(true), { passive: true });
+window.addEventListener("pointerup", (e) => handleVoicePointerEnd(e, false));
+window.addEventListener("pointercancel", (e) => handleVoicePointerEnd(e, true));
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && voicePress?.handsFree) {
+    if (voiceRec) {
+      finishVoice(true);
+    } else {
+      voicePress = null;
+      updateVoiceUi("idle");
+      showToast("已取消语音输入");
+    }
+  }
+});
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && state.token) {
+  if (document.hidden && (voicePress || voiceRec)) {
+    if (voiceRec) {
+      finishVoice(true);
+    } else {
+      voicePress = null;
+      updateVoiceUi("idle");
+    }
+    return;
+  }
+  if (!document.hidden && activeToken()) {
     if (!ws || ws.readyState !== WebSocket.OPEN) connectWebSocket();
     fetchTabs();
   }
@@ -1664,16 +2489,29 @@ if ("serviceWorker" in navigator) {
 }
 
 // Init
-importHashCredentials();
-const urlTab = new URLSearchParams(location.search).get("tab");
-if (urlTab) {
-  state.activeTabId = urlTab;
+const hashToast = importHashCredentials();
+const urlParams = new URLSearchParams(location.search);
+const urlInstance = (urlParams.get("instance") || "").trim();
+if (urlInstance) {
+  const matched = state.instances.find(
+    (inst) => inst.instanceId === urlInstance || inst.key === urlInstance
+  );
+  if (matched) {
+    state.activeInstanceKey = matched.key;
+  }
+}
+const urlTab = (urlParams.get("tab") || "").trim();
+if (urlTab && currentInstance()) {
+  currentInstance().activeTabId = urlTab;
 }
 applyDisplayPrefs();
 renderTabs();
 renderScreen();
 startBackgroundLoop();
-if (state.token) {
+if (activeToken()) {
   connectWebSocket();
   fetchTabs();
+}
+if (hashToast) {
+  showToast(hashToast);
 }

@@ -1,4 +1,4 @@
-const CACHE_NAME = "otty-pwa-v9";
+const CACHE_NAME = "otty-pwa-v11";
 
 self.addEventListener("install", () => {
   self.skipWaiting();

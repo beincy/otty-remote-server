@@ -12,7 +12,7 @@
   <link rel="manifest" href="/otty/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/otty/icon.svg" />
   <link rel="apple-touch-icon" href="/otty/icon.svg" />
-  <link rel="stylesheet" href="/otty/styles.css?v=15" />
+  <link rel="stylesheet" href="/otty/styles.css?v=17" />
 </head>
 <body>
   <div id="app">
@@ -33,6 +33,10 @@
             </div>
           </div>
           <button id="btn-new-tab" class="new-task-btn">＋ 新建会话</button>
+        </div>
+        <div id="instance-switcher" class="instance-switcher">
+          <div id="instance-chips" class="instance-chips"></div>
+          <button id="btn-add-instance" type="button" class="instance-add-btn" aria-label="添加电脑实例" title="添加电脑实例">＋</button>
         </div>
         <div id="tab-list-cards" class="task-card-list"></div>
       </div>
@@ -135,13 +139,26 @@
               id="msg-input"
               class="msg-input"
               rows="1"
-              placeholder="按住说话"
+              placeholder="输入指令..."
               autocomplete="off"
               autocorrect="off"
               autocapitalize="off"
               spellcheck="false"
             ></textarea>
             <button id="btn-delivery" class="mode-chip stream" title="切换：实时流式输入(边打字边同步终端看补全) / 整段排队发送">⚡ 流式</button>
+            <button
+              id="btn-voice"
+              class="voice-circle-btn"
+              type="button"
+              aria-label="语音输入（按住说话或轻点录音）"
+              title="按住说话（上滑取消），或轻点免持录音"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="2" width="6" height="12" rx="3"></rect>
+                <path d="M5 10a7 7 0 0 0 14 0"></path>
+                <line x1="12" y1="17" x2="12" y2="22"></line>
+              </svg>
+            </button>
             <button id="btn-send" class="send-circle-btn" aria-label="发送">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
                 <line x1="12" y1="19" x2="12" y2="5"></line>
@@ -156,7 +173,7 @@
     <!-- 轻提示 Toast -->
     <div id="toast" class="toast hidden"></div>
 
-    <!-- 语音录制浮层（类似微信：按住说话，上滑取消） -->
+    <!-- 语音录制浮层（支持按住说话/上滑取消，也支持轻点免持录音） -->
     <div id="voice-overlay" class="voice-overlay hidden" aria-live="polite">
       <div class="voice-card">
         <div class="voice-wave">
@@ -164,6 +181,10 @@
         </div>
         <div id="voice-timer" class="voice-timer">0:00</div>
         <div id="voice-hint" class="voice-hint">松开 识别，上滑 取消</div>
+        <div id="voice-actions" class="voice-actions hidden">
+          <button id="btn-voice-cancel" class="voice-action-btn cancel" type="button">取消</button>
+          <button id="btn-voice-done" class="voice-action-btn done" type="button">完成识别</button>
+        </div>
       </div>
     </div>
 
@@ -229,24 +250,51 @@
             <button type="button" class="seg-btn" data-size="14">大字 (14px)</button>
           </div>
 
-          <label class="field-label" for="input-token">实例长 Token</label>
-          <input id="input-token" class="field-input" type="password" placeholder="粘贴 otty_ 开头的长 Token" autocomplete="off" />
-
-          <label class="field-label" for="input-instance">实例 ID（可选，默认留空）</label>
-          <input id="input-instance" class="field-input" type="text" placeholder="inst_..." autocomplete="off" />
+          <div class="instance-section-header">
+            <label class="field-label">已配置的电脑实例</label>
+            <button type="button" id="btn-settings-add-instance" class="inline-action-btn">＋ 添加实例</button>
+          </div>
+          <div id="instance-manage-list" class="instance-manage-list"></div>
 
           <div class="pwa-tip">
             <strong>📲 全屏 App 模式：</strong>在手机 Safari 点底部「分享 → 添加到主屏幕」，从桌面打开即可彻底隐藏浏览器地址栏与底部菜单。
           </div>
         </div>
         <div class="sheet-footer">
-          <button class="secondary-btn" data-close="modal-settings">取消</button>
-          <button id="btn-save-settings" class="primary-btn">保存设置</button>
+          <button class="primary-btn" data-close="modal-settings">完成</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 抽屉 4：添加 / 编辑电脑实例 Bottom Sheet -->
+    <div id="modal-instance" class="sheet-backdrop hidden">
+      <div class="bottom-sheet">
+        <div class="sheet-handle"></div>
+        <div class="sheet-header">
+          <h3 id="modal-instance-title">添加电脑实例</h3>
+          <button class="sheet-close" data-close="modal-instance">✕</button>
+        </div>
+        <div class="sheet-body">
+          <label class="field-label" for="input-inst-name">实例备注名</label>
+          <input id="input-inst-name" class="field-input" type="text" placeholder="例如：公司 MacBook / 家里 Mac Studio" autocomplete="off" />
+
+          <label class="field-label" for="input-inst-token">实例长 Token</label>
+          <input id="input-inst-token" class="field-input" type="password" placeholder="粘贴 otty_ 开头的长 Token" autocomplete="off" />
+
+          <label class="field-label" for="input-inst-id">实例 ID（可选，默认留空）</label>
+          <input id="input-inst-id" class="field-input" type="text" placeholder="inst_..." autocomplete="off" />
+
+          <div class="field-hint">💡 也可以直接在手机浏览器打开电脑端启动时打印的 <code>#token=...</code> 链接，自动导入并新增实例。</div>
+        </div>
+        <div class="sheet-footer">
+          <button type="button" id="btn-delete-instance" class="secondary-btn danger-btn hidden">删除</button>
+          <button type="button" class="secondary-btn" data-close="modal-instance">取消</button>
+          <button type="button" id="btn-save-instance" class="primary-btn">保存并连接</button>
         </div>
       </div>
     </div>
   </div>
 
-  <script type="module" src="/otty/app.js?v=15"></script>
+  <script type="module" src="/otty/app.js?v=17"></script>
 </body>
 </html>
