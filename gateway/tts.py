@@ -1,48 +1,65 @@
-"""Text-to-speech proxy and WAV->PCM16 helper for the AI Walkie-Talkie.
+"""Text-to-speech proxy and PCM helper for the AI Walkie-Talkie.
 
-Uses Alibaba Cloud DashScope ``qwen-audio-3.1-tts-flash`` on the same
-multimodal-generation endpoint and ``DASHSCOPE_API_KEY`` as ``gateway/asr.py``.
+Uses Alibaba Cloud DashScope ``qwen-audio-3.1-tts-flash`` over the official
+DashScope WebSocket ``SpeechSynthesizer`` protocol (``/api-ws/v1/inference``)
+by default, and also supports HTTP ``multimodal-generation`` endpoints when
+``OTTY_TTS_ENDPOINT`` is explicitly configured to an ``http(s)://`` URL.
 
 Environment variables:
 
 - ``DASHSCOPE_API_KEY`` (required to enable TTS on the gateway)
 - ``OTTY_TTS_ENABLED`` (default ``1``; set ``0`` to disable auto TTS push)
 - ``OTTY_TTS_MODEL`` (default ``qwen-audio-3.1-tts-flash``)
-- ``OTTY_TTS_ENDPOINT`` (defaults to ``OTTY_ASR_ENDPOINT`` or DashScope Beijing
-  multimodal-generation URL)
-- ``OTTY_TTS_VOICE`` (default ``Cherry``)
-- ``OTTY_TTS_LANGUAGE`` (default ``Auto``)
+- ``OTTY_TTS_ENDPOINT`` (default ``wss://<asr-host>/api-ws/v1/inference``)
+- ``OTTY_TTS_VOICE`` (default ``longanlingxin_v3.1``)
+- ``OTTY_TTS_LANGUAGE`` (default ``Auto``, used by HTTP endpoints)
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import json
 import os
 import struct
+import uuid
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
+import websockets
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from .asr import DEFAULT_ASR_ENDPOINT
 
 DEFAULT_TTS_MODEL = "qwen-audio-3.1-tts-flash"
-DEFAULT_TTS_VOICE = "Cherry"
+DEFAULT_TTS_VOICE = "longanlingxin_v3.1"
 DEFAULT_TTS_LANGUAGE = "Auto"
 DEFAULT_TTS_SAMPLE_RATE = 16000
+UPSTREAM_WS_SAMPLE_RATE = 24000
 MAX_TTS_TEXT_CHARS = 500
 MAX_TTS_AUDIO_BYTES = 4 * 1024 * 1024
 _FALSY = {"0", "false", "no", "off"}
+
+
+def default_tts_ws_endpoint(asr_endpoint: str = DEFAULT_ASR_ENDPOINT) -> str:
+    parsed = urlsplit(asr_endpoint.strip() or DEFAULT_ASR_ENDPOINT)
+    host = parsed.netloc or "llm-6b7p48qstpbrqpqn.cn-beijing.maas.aliyuncs.com"
+    scheme = "ws" if parsed.scheme == "http" else "wss"
+    return f"{scheme}://{host}/api-ws/v1/inference"
+
+
+DEFAULT_TTS_ENDPOINT = default_tts_ws_endpoint(DEFAULT_ASR_ENDPOINT)
 
 
 @dataclass(frozen=True)
 class TtsSettings:
     api_key: str = ""
     model: str = DEFAULT_TTS_MODEL
-    endpoint: str = DEFAULT_ASR_ENDPOINT
+    endpoint: str = DEFAULT_TTS_ENDPOINT
     voice: str = DEFAULT_TTS_VOICE
     language: str = DEFAULT_TTS_LANGUAGE
     auto_push: bool = True
@@ -52,14 +69,18 @@ class TtsSettings:
     def enabled(self) -> bool:
         return self.auto_push and bool(self.api_key.strip())
 
+    @property
+    def uses_websocket(self) -> bool:
+        ep = self.endpoint.strip().lower()
+        return ep.startswith(("ws://", "wss://")) or "/api-ws/" in ep
+
     @classmethod
     def from_env(cls) -> TtsSettings:
         auto_raw = (os.getenv("OTTY_TTS_ENABLED") or "1").strip().lower()
-        endpoint = (
-            os.getenv("OTTY_TTS_ENDPOINT")
-            or os.getenv("OTTY_ASR_ENDPOINT")
-            or DEFAULT_ASR_ENDPOINT
-        ).strip()
+        asr_ep = (os.getenv("OTTY_ASR_ENDPOINT") or DEFAULT_ASR_ENDPOINT).strip()
+        endpoint = (os.getenv("OTTY_TTS_ENDPOINT") or "").strip()
+        if not endpoint:
+            endpoint = default_tts_ws_endpoint(asr_ep)
         return cls(
             api_key=(os.getenv("DASHSCOPE_API_KEY") or "").strip(),
             model=(os.getenv("OTTY_TTS_MODEL") or DEFAULT_TTS_MODEL).strip(),
@@ -109,7 +130,6 @@ def parse_wav_pcm16(raw: bytes, fallback_sr: int = 24000) -> tuple[bytes, int]:
             sample_rate = int(sr) if sr > 0 else fallback_sr
             bits = int(bps)
         elif chunk_id == b"data":
-            # Streaming WAV headers sometimes report 0xFFFFFFFF for unknown size.
             if chunk_size == 0xFFFFFFFF or chunk_start + chunk_size > total:
                 data_bytes = raw[chunk_start:]
             else:
@@ -124,7 +144,6 @@ def parse_wav_pcm16(raw: bytes, fallback_sr: int = 24000) -> tuple[bytes, int]:
     if channels == 1:
         return data_bytes[: len(data_bytes) - (len(data_bytes) % 2)], sample_rate
 
-    # Downmix multi-channel 16-bit PCM to mono by averaging channels.
     frame_bytes = channels * 2
     n_frames = len(data_bytes) // frame_bytes
     mono = bytearray(n_frames * 2)
@@ -177,6 +196,28 @@ def build_tts_payload(settings: TtsSettings, body: TtsRequest) -> dict[str, Any]
     }
 
 
+def build_ws_run_task(
+    settings: TtsSettings, body: TtsRequest, task_id: str, sample_rate: int = UPSTREAM_WS_SAMPLE_RATE
+) -> dict[str, Any]:
+    voice = (body.voice or settings.voice or DEFAULT_TTS_VOICE).strip()
+    return {
+        "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
+        "payload": {
+            "task_group": "audio",
+            "task": "tts",
+            "function": "SpeechSynthesizer",
+            "model": settings.model,
+            "parameters": {
+                "text_type": "PlainText",
+                "voice": voice,
+                "format": "pcm",
+                "sample_rate": sample_rate,
+            },
+            "input": {},
+        },
+    }
+
+
 def extract_audio_source(payload: Any) -> tuple[str, str]:
     """Return ``(audio_url, audio_b64)`` from DashScope multimodal-generation response."""
     if not isinstance(payload, dict):
@@ -203,14 +244,108 @@ def extract_audio_source(payload: Any) -> tuple[str, str]:
     return "", ""
 
 
-async def synthesize_pcm(
+async def _synthesize_pcm_ws(
+    settings: TtsSettings,
+    body: TtsRequest,
+    ws_connect: Any = None,
+) -> tuple[bytes, int]:
+    task_id = uuid.uuid4().hex
+    upstream_rate = UPSTREAM_WS_SAMPLE_RATE
+    ws_url = settings.endpoint.strip()
+    if ws_url.startswith("https://"):
+        ws_url = "wss://" + ws_url[8:]
+    elif ws_url.startswith("http://"):
+        ws_url = "ws://" + ws_url[7:]
+
+    connector = ws_connect or websockets.connect
+    data = bytearray()
+    try:
+        async with (
+            asyncio.timeout(settings.timeout),
+            connector(
+                ws_url,
+                additional_headers={"Authorization": f"Bearer {settings.api_key}"},
+                max_size=MAX_TTS_AUDIO_BYTES,
+            ) as ws,
+        ):
+            await ws.send(
+                json.dumps(
+                    build_ws_run_task(settings, body, task_id, upstream_rate),
+                    ensure_ascii=False,
+                )
+            )
+            async for raw in ws:
+                if isinstance(raw, (bytes, bytearray)):
+                    if len(data) + len(raw) > MAX_TTS_AUDIO_BYTES:
+                        raise HTTPException(502, "TTS audio exceeds size limit")
+                    data.extend(raw)
+                    continue
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                header = event.get("header") if isinstance(event, dict) else None
+                kind = header.get("event") if isinstance(header, dict) else None
+                if kind == "task-started":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "header": {
+                                    "action": "continue-task",
+                                    "task_id": task_id,
+                                    "streaming": "duplex",
+                                },
+                                "payload": {"input": {"text": body.text.strip()}},
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "header": {
+                                    "action": "finish-task",
+                                    "task_id": task_id,
+                                    "streaming": "duplex",
+                                },
+                                "payload": {"input": {}},
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                elif kind == "task-failed":
+                    msg = (
+                        header.get("error_message")
+                        or header.get("error_code")
+                        or "TTS task failed"
+                    )
+                    raise HTTPException(502, f"TTS failed: {str(msg)[:200]}")
+                elif kind == "task-finished":
+                    break
+            else:
+                if not data:
+                    raise HTTPException(502, "TTS WebSocket closed before audio finished")
+    except HTTPException:
+        raise
+    except TimeoutError as exc:
+        raise HTTPException(504, "TTS service timed out") from exc
+    except (OSError, websockets.WebSocketException, RuntimeError) as exc:
+        raise HTTPException(502, f"TTS WebSocket unreachable: {exc}") from exc
+
+    pcm = bytes(data[: len(data) - (len(data) % 2)])
+    if not pcm:
+        raise HTTPException(502, "TTS returned empty PCM stream")
+    target_rate = body.sample_rate or DEFAULT_TTS_SAMPLE_RATE
+    if upstream_rate != target_rate:
+        pcm = resample_pcm16_mono(pcm, upstream_rate, target_rate)
+    return pcm, target_rate
+
+
+async def _synthesize_pcm_http(
     settings: TtsSettings,
     body: TtsRequest,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[bytes, int]:
-    """Call DashScope Qwen TTS and return ``(pcm16_mono_bytes, target_sample_rate)``."""
-    if not settings.api_key.strip():
-        raise HTTPException(503, "TTS is not configured (set DASHSCOPE_API_KEY)")
     headers = {
         "Authorization": f"Bearer {settings.api_key}",
         "Content-Type": "application/json",
@@ -239,7 +374,9 @@ async def synthesize_pcm(
             try:
                 raw_audio = base64.b64decode(audio_b64, validate=True)
             except (binascii.Error, ValueError) as exc:
-                raise HTTPException(502, f"TTS returned invalid base64 audio: {exc}") from exc
+                raise HTTPException(
+                    502, f"TTS returned invalid base64 audio: {exc}"
+                ) from exc
         elif audio_url:
             dl = await client.get(audio_url)
             if dl.status_code >= 400:
@@ -267,12 +404,29 @@ async def synthesize_pcm(
     return pcm, target_rate
 
 
+async def synthesize_pcm(
+    settings: TtsSettings,
+    body: TtsRequest,
+    client: httpx.AsyncClient | None = None,
+    ws_connect: Any = None,
+) -> tuple[bytes, int]:
+    """Call DashScope Qwen TTS and return ``(pcm16_mono_bytes, target_sample_rate)``."""
+    if not settings.api_key.strip():
+        raise HTTPException(503, "TTS is not configured (set DASHSCOPE_API_KEY)")
+    if settings.uses_websocket and client is None:
+        return await _synthesize_pcm_ws(settings, body, ws_connect=ws_connect)
+    return await _synthesize_pcm_http(settings, body, client=client)
+
+
 async def synthesize(
     settings: TtsSettings,
     body: TtsRequest,
     client: httpx.AsyncClient | None = None,
+    ws_connect: Any = None,
 ) -> TtsResult:
-    pcm, sr = await synthesize_pcm(settings, body, client=client)
+    pcm, sr = await synthesize_pcm(
+        settings, body, client=client, ws_connect=ws_connect
+    )
     return TtsResult(
         audio=base64.b64encode(pcm).decode("ascii"),
         format="pcm",

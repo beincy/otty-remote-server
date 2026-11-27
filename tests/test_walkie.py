@@ -270,6 +270,72 @@ def test_tts_wav_parse_and_resample():
 
 
 @pytest.mark.anyio
+async def test_tts_dashscope_ws_synthesis():
+    pcm24 = struct.pack("<480h", *([600] * 480))
+    sent_frames: list[dict] = []
+
+    class FakeWs:
+        def __init__(self):
+            self._queue: list[str | bytes] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send(self, raw: str):
+            msg = json.loads(raw)
+            sent_frames.append(msg)
+            action = msg["header"]["action"]
+            if action == "run-task":
+                self._queue.append(json.dumps({"header": {"event": "task-started"}}))
+            elif action == "finish-task":
+                self._queue.append(pcm24[:480])
+                self._queue.append(pcm24[480:])
+                self._queue.append(json.dumps({"header": {"event": "task-finished"}}))
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self._queue:
+                raise StopAsyncIteration
+            return self._queue.pop(0)
+
+    seen_connect = {}
+
+    def fake_connect(url, **kwargs):
+        seen_connect["url"] = url
+        seen_connect["headers"] = kwargs.get("additional_headers")
+        return FakeWs()
+
+    settings = TtsSettings(
+        api_key="sk-test-ws-tts",
+        model="qwen-audio-3.1-tts-flash",
+        endpoint="wss://llm-6b7p48qstpbrqpqn.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference",
+        voice="longanlingxin_v3.1",
+    )
+    pcm, sr = await synthesize_pcm(
+        settings,
+        TtsRequest(text="测试流式合成", sample_rate=16000),
+        ws_connect=fake_connect,
+    )
+    assert seen_connect["url"].endswith("/api-ws/v1/inference")
+    assert seen_connect["headers"]["Authorization"] == "Bearer sk-test-ws-tts"
+    assert [m["header"]["action"] for m in sent_frames] == [
+        "run-task",
+        "continue-task",
+        "finish-task",
+    ]
+    assert sent_frames[0]["payload"]["model"] == "qwen-audio-3.1-tts-flash"
+    assert sent_frames[0]["payload"]["parameters"]["voice"] == "longanlingxin_v3.1"
+    assert sent_frames[1]["payload"]["input"]["text"] == "测试流式合成"
+    assert sr == 16000
+    assert len(pcm) == 320 * 2
+
+
+@pytest.mark.anyio
 async def test_tts_dashscope_url_synthesis():
     pcm24 = struct.pack("<480h", *([500] * 480))
     wav_bytes = _make_wav(pcm24, sample_rate=24000)

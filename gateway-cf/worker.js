@@ -252,14 +252,33 @@ async function transcribeWithDashScope(env, body) {
 // 复用 DASHSCOPE_API_KEY；可选 OTTY_TTS_MODEL / OTTY_TTS_ENDPOINT / OTTY_TTS_VOICE / OTTY_TTS_LANGUAGE
 // ---------------------------------------------------------------------------
 const DEFAULT_TTS_MODEL = "qwen-audio-3.1-tts-flash";
-const DEFAULT_TTS_VOICE = "Cherry";
+const DEFAULT_TTS_ENDPOINT =
+  "wss://llm-6b7p48qstpbrqpqn.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference";
+const DEFAULT_TTS_VOICE = "longanlingxin_v3.1";
 const DEFAULT_TTS_LANGUAGE = "Auto";
 const DEFAULT_TTS_SAMPLE_RATE = 16000;
+const UPSTREAM_WS_SAMPLE_RATE = 24000;
 const MAX_TTS_TEXT_CHARS = 500;
 const MAX_TTS_AUDIO_BYTES = 4 * 1024 * 1024;
 const TTS_WS_CHUNK_BYTES = 2048;
 const TTS_PACE_INTERVAL_BYTES = 4096;
 const TTS_PACE_SLEEP_MS = 45;
+
+function resolveTtsEndpoint(env) {
+  const explicit = String(env?.OTTY_TTS_ENDPOINT || "").trim();
+  if (explicit) return explicit;
+  const asr = String(env?.OTTY_ASR_ENDPOINT || "").trim();
+  if (asr) {
+    try {
+      const u = new URL(asr);
+      const scheme = u.protocol === "http:" ? "ws:" : "wss:";
+      return `${scheme}//${u.host}/api-ws/v1/inference`;
+    } catch {
+      // Fall back to default
+    }
+  }
+  return DEFAULT_TTS_ENDPOINT;
+}
 
 function isTtsAutoEnabled(env) {
   const raw = String(env?.OTTY_TTS_ENABLED ?? "1").trim().toLowerCase();
@@ -387,10 +406,166 @@ function validateTtsBody(body) {
   return null;
 }
 
+async function synthesizePcmViaWs(env, body, endpoint, model, voice) {
+  const httpUrl = endpoint.replace(/^wss:/i, "https:").replace(/^ws:/i, "http:");
+  let upgradeRes;
+  try {
+    upgradeRes = await fetch(httpUrl, {
+      headers: {
+        Upgrade: "websocket",
+        Authorization: `Bearer ${env.DASHSCOPE_API_KEY.trim()}`,
+      },
+    });
+  } catch (err) {
+    return { status: 502, error: `TTS WebSocket unreachable: ${err}` };
+  }
+  const ws = upgradeRes.webSocket;
+  if (!ws) {
+    let text = "";
+    try {
+      text = (await upgradeRes.text()).slice(0, 200);
+    } catch {
+      text = "";
+    }
+    return {
+      status: 502,
+      error: `TTS WebSocket upgrade failed (${upgradeRes.status}): ${text || "no webSocket"}`,
+    };
+  }
+  ws.accept();
+
+  const taskId = crypto.randomUUID().replace(/-/g, "");
+  const upstreamRate = UPSTREAM_WS_SAMPLE_RATE;
+  const chunks = [];
+  let totalBytes = 0;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+        // Ignore
+      }
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      finish({ status: 504, error: "TTS WebSocket timed out" });
+    }, 30000);
+
+    ws.addEventListener("message", (event) => {
+      if (settled) return;
+      if (typeof event.data !== "string") {
+        const bytes =
+          event.data instanceof ArrayBuffer
+            ? new Uint8Array(event.data)
+            : ArrayBuffer.isView(event.data)
+            ? new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength)
+            : null;
+        if (!bytes) return;
+        if (totalBytes + bytes.byteLength > MAX_TTS_AUDIO_BYTES) {
+          finish({ status: 502, error: "TTS audio exceeds size limit" });
+          return;
+        }
+        chunks.push(bytes.slice());
+        totalBytes += bytes.byteLength;
+        return;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      const kind = msg?.header?.event;
+      if (kind === "task-started") {
+        try {
+          ws.send(
+            JSON.stringify({
+              header: { action: "continue-task", task_id: taskId, streaming: "duplex" },
+              payload: { input: { text: body.text } },
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              header: { action: "finish-task", task_id: taskId, streaming: "duplex" },
+              payload: { input: {} },
+            })
+          );
+        } catch (err) {
+          finish({ status: 502, error: `TTS send failed: ${err}` });
+        }
+      } else if (kind === "task-failed") {
+        const errMsg = msg?.header?.error_message || msg?.header?.error_code || "TTS task failed";
+        finish({ status: 502, error: `TTS failed: ${String(errMsg).slice(0, 200)}` });
+      } else if (kind === "task-finished") {
+        const aligned = totalBytes - (totalBytes % 2);
+        if (aligned <= 0) {
+          finish({ status: 502, error: "TTS returned empty PCM stream" });
+          return;
+        }
+        const merged = new Uint8Array(aligned);
+        let offset = 0;
+        for (const c of chunks) {
+          const take = Math.min(c.byteLength, aligned - offset);
+          if (take > 0) {
+            merged.set(c.subarray(0, take), offset);
+            offset += take;
+          }
+        }
+        const targetRate = body.sample_rate || DEFAULT_TTS_SAMPLE_RATE;
+        const pcm =
+          upstreamRate !== targetRate
+            ? resamplePcm16Mono(merged, upstreamRate, targetRate)
+            : merged;
+        finish({ status: 200, pcm, sampleRate: targetRate, model });
+      }
+    });
+
+    ws.addEventListener("error", () => {
+      finish({ status: 502, error: "TTS WebSocket error" });
+    });
+    ws.addEventListener("close", () => {
+      if (!settled) {
+        finish({ status: 502, error: "TTS WebSocket closed before task-finished" });
+      }
+    });
+
+    try {
+      ws.send(
+        JSON.stringify({
+          header: { action: "run-task", task_id: taskId, streaming: "duplex" },
+          payload: {
+            task_group: "audio",
+            task: "tts",
+            function: "SpeechSynthesizer",
+            model,
+            parameters: {
+              text_type: "PlainText",
+              voice,
+              format: "pcm",
+              sample_rate: upstreamRate,
+            },
+            input: {},
+          },
+        })
+      );
+    } catch (err) {
+      finish({ status: 502, error: `TTS run-task send failed: ${err}` });
+    }
+  });
+}
+
 async function synthesizePcmWithDashScope(env, body) {
   const model = (env.OTTY_TTS_MODEL || DEFAULT_TTS_MODEL).trim();
-  const endpoint = (env.OTTY_TTS_ENDPOINT || env.OTTY_ASR_ENDPOINT || DEFAULT_ASR_ENDPOINT).trim();
+  const endpoint = resolveTtsEndpoint(env);
   const voice = String(body.voice || env.OTTY_TTS_VOICE || DEFAULT_TTS_VOICE).trim();
+  if (/^wss?:\/\//i.test(endpoint) || endpoint.includes("/api-ws/")) {
+    return synthesizePcmViaWs(env, body, endpoint, model, voice);
+  }
   const language = String(
     body.language_type || env.OTTY_TTS_LANGUAGE || DEFAULT_TTS_LANGUAGE
   ).trim();

@@ -329,6 +329,7 @@ test("reply_device pushes to targeted online device, streams TTS PCM, and queues
   const wavB64 = btoa(String.fromCharCode(...wav));
 
   f.env.DASHSCOPE_API_KEY = "sk-test-cf-tts";
+  f.env.OTTY_TTS_ENDPOINT = "https://tts.example/api/v1/services/aigc/multimodal-generation/generation";
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () =>
     new Response(JSON.stringify({ output: { audio: { data: wavB64 } } }), {
@@ -397,6 +398,71 @@ test("reply_device pushes to targeted online device, streams TTS PCM, and queues
     f.a.hub.flushDeviceInbox(wsLate, "wt_sleep");
     assert.equal(lateReceived.length, 1);
     assert.equal(lateReceived[0].text, "离线回复已排队");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("CF gateway defaults TTS to DashScope WebSocket SpeechSynthesizer protocol", async () => {
+  const f = await fixture();
+  const pcm24 = new Uint8Array(480 * 2);
+  pcm24.fill(5);
+  const sent = [];
+  const listeners = new Map();
+  const emit = (type, event) => {
+    for (const fn of listeners.get(type) || []) fn(event);
+  };
+  const fakeWs = {
+    accept() {},
+    close() {},
+    addEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      if (msg.header.action === "run-task") {
+        queueMicrotask(() => emit("message", { data: JSON.stringify({ header: { event: "task-started" } }) }));
+      } else if (msg.header.action === "finish-task") {
+        queueMicrotask(() => {
+          emit("message", { data: pcm24.buffer });
+          emit("message", { data: JSON.stringify({ header: { event: "task-finished" } }) });
+        });
+      }
+    },
+  };
+  f.env.DASHSCOPE_API_KEY = "sk-test-ws-cf";
+  const origFetch = globalThis.fetch;
+  let seenUrl = "";
+  globalThis.fetch = async (url, init) => {
+    seenUrl = String(url);
+    assert.equal(init.headers.Upgrade, "websocket");
+    return { status: 101, webSocket: fakeWs };
+  };
+  const pendingTasks = [];
+  f.b.hub.ctx.waitUntil = (p) => pendingTasks.push(p);
+  try {
+    const bin = [];
+    const txt = [];
+    const wsDev = { send(raw) { if (typeof raw === "string") txt.push(JSON.parse(raw)); else bin.push(new Uint8Array(raw)); } };
+    f.b.hub.subscribers.add(wsDev);
+    f.b.hub.bindDevice(wsDev, "wt_ws_tts");
+    const res = await f.rpc("tools/call", {
+      name: "reply_device",
+      arguments: { device_id: "wt_ws_tts", tab_id: "t_b", text: "部署完成了" },
+    });
+    assert.equal(res.body.result.structuredContent.tts_scheduled, true);
+    await Promise.all(pendingTasks);
+    assert.ok(seenUrl.endsWith("/api-ws/v1/inference"));
+    assert.deepEqual(sent.map((m) => m.header.action), ["run-task", "continue-task", "finish-task"]);
+    assert.equal(sent[0].payload.model, "qwen-audio-3.1-tts-flash");
+    assert.equal(sent[0].payload.parameters.voice, "longanlingxin_v3.1");
+    assert.equal(txt[1].event, "device.tts.start");
+    assert.equal(txt[2].event, "device.tts.end");
+    // 480 samples @24kHz resampled to 16kHz -> 320 samples (640 bytes)
+    assert.equal(bin.reduce((s, b) => s + b.byteLength, 0), 640);
   } finally {
     globalThis.fetch = origFetch;
   }
