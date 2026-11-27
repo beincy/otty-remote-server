@@ -245,9 +245,9 @@ export async function serveMcp(request, hub, policy) {
   }, async (args, target) => ({ view: await api(target, "POST", "/api/v1/view", "", {
     target: args.target, mode: args.mode, placement: args.placement,
   }) }), true);
-  register("reply_device", "control", "Push a short one-sentence plain-text reply back to a user's handheld AI walkie-talkie device via the Gateway. Use the device_id (and optional tab_id) provided in the user's walkie-talkie message.", {
+  register("reply_device", "control", "Push a concise, spoken-friendly plain-text reply back to a user's handheld AI walkie-talkie device via the Gateway. Give the result and conclusion directly without expanding or digressing; briefly flag cautions without details.", {
     device_id: deviceId.describe("Target walkie-talkie device ID from the user's message (e.g. wt_a1b2c3)"),
-    text: text(500).describe("Concise one-sentence plain-text reply (no Markdown) for the small device screen"),
+    text: text(500).describe("Concise, conversational plain-text result/conclusion (no Markdown, no elaboration)"),
     tab_id: tabId.describe("Source Otty tab ID so the device groups replies by agent").optional(),
     agent: text(64).describe("Optional short sender label (e.g. Claude, Codex, tab title)").optional(),
   }, async (args) => hub.replyDevice(args), false);

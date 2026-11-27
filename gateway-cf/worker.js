@@ -24,8 +24,9 @@ function formatWalkieMessage(text, deviceId, tabId) {
     `${clean}\n\n` +
     `[对讲机回复要求] 此消息来自用户的手持 AI 对讲机（device_id=${deviceId}${ctxTab}）。` +
     `处理完成后，请务必调用 Otty MCP 的 reply_device 工具，` +
-    `传入 device_id="${deviceId}"${tabHint}，` +
-    `用一句话（不超过60字、纯文本无Markdown）简短汇报结果。`
+    `传入 device_id="${deviceId}"${tabHint}。` +
+    `回复必须精简、纯文本无Markdown、适合口语播报：直接给出结果和结论，` +
+    `禁止扩展和发散（除非用户追问）；如有重要注意事项可简要提醒，不要展开具体细节。`
   );
 }
 

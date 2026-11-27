@@ -867,9 +867,9 @@ async def run_open_view(args, target, router):
 @tool(
     "reply_device",
     "control",
-    "Push a short one-sentence plain-text reply back to a user's handheld AI "
-    "walkie-talkie device via the Gateway. Use the device_id (and optional "
-    "tab_id) provided in the user's walkie-talkie message.",
+    "Push a concise, spoken-friendly plain-text reply back to a user's handheld "
+    "AI walkie-talkie device via the Gateway. Give the result and conclusion "
+    "directly without expanding or digressing; briefly flag cautions without details.",
     {
         "device_id": f_pattern(
             DEVICE_ID_RE,
@@ -877,7 +877,7 @@ async def run_open_view(args, target, router):
         ),
         "text": f_text(
             500,
-            "Concise one-sentence plain-text reply (no Markdown) for the small device screen",
+            "Concise, conversational plain-text result/conclusion (no Markdown, no elaboration)",
         ),
         "tab_id": FieldSpec(
             {
