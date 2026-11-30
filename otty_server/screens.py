@@ -1,6 +1,7 @@
 import glob
 import json
 import os
+import re
 import secrets
 import time
 from collections import OrderedDict
@@ -10,13 +11,28 @@ from datetime import UTC, datetime
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+_PASTED_TAG_RE = re.compile(r"</?pasted_content\b[^>]*>", re.IGNORECASE)
+_PROMPT_PREFIX_RE = re.compile(r"^[›❯>●•⏺]\s+")
+_INLINE_MD_RE = re.compile(r"[`*]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+
+
+def _clean_claude_user_text(txt: str) -> str:
+    return _PASTED_TAG_RE.sub("", txt).strip()
+
+
+def _normalize_for_match(line: str) -> str:
+    s = line.strip()
+    s = _PROMPT_PREFIX_RE.sub("", s)
+    s = _INLINE_MD_RE.sub("", s)
+    return _MULTI_SPACE_RE.sub(" ", s).strip()
+
 
 def _find_claude_jsonl(session_id: str, cwd: str) -> str | None:
     if session_id:
         pattern = os.path.expanduser(f"~/.claude/projects/*/{session_id}.jsonl")
         matches = glob.glob(pattern)
-        if matches:
-            return matches[0]
+        return matches[0] if matches else None
     if cwd:
         slug = "-" + cwd.strip("/").replace("/", "-")
         project_dir = os.path.expanduser(f"~/.claude/projects/{slug}")
@@ -46,12 +62,16 @@ def _parse_claude_jsonl(fpath: str) -> list[str]:
                 msg = obj.get("message") or {}
                 content = msg.get("content")
                 if t == "user" and isinstance(content, str):
-                    txt = content.strip()
-                    if (
-                        not txt
-                        or txt.startswith("<local-command")
-                        or txt.startswith("<command-")
+                    raw_txt = content.strip()
+                    if "<command-name>/clear</command-name>" in raw_txt:
+                        lines.clear()
+                        continue
+                    if not raw_txt or raw_txt.startswith(
+                        ("<local-command", "<command-", "<system-reminder")
                     ):
+                        continue
+                    txt = _clean_claude_user_text(raw_txt)
+                    if not txt:
                         continue
                     lines.append("")
                     for i, line in enumerate(txt.splitlines()):
@@ -76,7 +96,16 @@ def _parse_claude_jsonl(fpath: str) -> list[str]:
                                 or ""
                             )
                             if isinstance(summary, str):
-                                summary = summary.splitlines()[0][:80]
+                                summary_lines = summary.splitlines()
+                                first_line = (
+                                    summary_lines[0].strip() if summary_lines else ""
+                                )
+                                if len(first_line) > 80:
+                                    summary = first_line[:79] + "…"
+                                elif len(summary_lines) > 1:
+                                    summary = first_line + "…"
+                                else:
+                                    summary = first_line
                             lines.append(f"● {name}({summary})")
     except Exception:
         return []
@@ -177,6 +206,44 @@ def _parse_codex_jsonl(fpath: str) -> list[str]:
     return lines
 
 
+def _trim_overlapping_history(
+    history: list[str], live_lines: list[str]
+) -> list[str]:
+    """Drop the trailing portion of JSONL history that already appears in live_lines."""
+    anchors: list[str] = []
+    for line in live_lines:
+        stripped = line.strip()
+        if not _PROMPT_PREFIX_RE.match(stripped):
+            continue
+        norm = _normalize_for_match(stripped)
+        if len(norm) < 4 or norm.startswith("/"):
+            continue
+        anchors.append(norm)
+
+    if not anchors:
+        return history
+
+    prefixed = [bool(_PROMPT_PREFIX_RE.match(h.strip())) for h in history]
+    norm_history = [_normalize_for_match(h) if p else "" for h, p in zip(history, prefixed)]
+
+    for anchor in anchors:
+        key = anchor[:24]
+        prefix = key[:16]
+        for idx in range(len(history) - 1, -1, -1):
+            if not prefixed[idx]:
+                continue
+            cand = norm_history[idx]
+            if not cand:
+                continue
+            if len(key) >= 16:
+                matched = cand.startswith(prefix)
+            else:
+                matched = cand == key or cand.startswith(key)
+            if matched:
+                return history[:idx]
+    return history
+
+
 def load_agent_history_fallback(
     agent: str,
     session_id: str,
@@ -200,17 +267,7 @@ def load_agent_history_fallback(
     if not history:
         return []
 
-    first_prompts = [
-        line.strip()
-        for line in live_lines
-        if line.strip().startswith(("› ", "❯ ", "● ", "• ")) and len(line.strip()) > 6
-    ]
-    if first_prompts:
-        anchor = first_prompts[0][:24]
-        for idx in range(len(history) - 1, max(-1, len(history) - 120), -1):
-            if history[idx].strip().startswith(anchor[:16]):
-                history = history[:idx]
-                break
+    history = _trim_overlapping_history(history, live_lines)
 
     while history and not history[-1].strip():
         history.pop()
