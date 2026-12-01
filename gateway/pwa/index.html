@@ -12,7 +12,7 @@
   <link rel="manifest" href="/otty/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/otty/icon.svg" />
   <link rel="apple-touch-icon" href="/otty/icon.svg" />
-  <link rel="stylesheet" href="/otty/styles.css?v=17" />
+  <link rel="stylesheet" href="/otty/styles.css?v=18" />
 </head>
 <body>
   <div id="app">
@@ -145,18 +145,37 @@
               autocapitalize="off"
               spellcheck="false"
             ></textarea>
+            <button
+              id="btn-voice-hold"
+              class="voice-hold-btn hidden"
+              type="button"
+              aria-label="按住说话"
+              title="按住说话，松开自动识别并拼接到输入框；上滑取消"
+            >
+              按住 说话
+            </button>
             <button id="btn-delivery" class="mode-chip stream" title="切换：实时流式输入(边打字边同步终端看补全) / 整段排队发送">⚡ 流式</button>
             <button
               id="btn-voice"
               class="voice-circle-btn"
               type="button"
-              aria-label="语音输入（按住说话或轻点录音）"
-              title="按住说话（上滑取消），或轻点免持录音"
+              aria-label="切换语音输入"
+              title="点击切换到语音输入"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <svg class="icon-mic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="9" y="2" width="6" height="12" rx="3"></rect>
                 <path d="M5 10a7 7 0 0 0 14 0"></path>
                 <line x1="12" y1="17" x2="12" y2="22"></line>
+              </svg>
+              <svg class="icon-keyboard hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="5" width="20" height="14" rx="2.5"></rect>
+                <line x1="6" y1="9" x2="6.01" y2="9"></line>
+                <line x1="10" y1="9" x2="10.01" y2="9"></line>
+                <line x1="14" y1="9" x2="14.01" y2="9"></line>
+                <line x1="18" y1="9" x2="18.01" y2="9"></line>
+                <line x1="6" y1="13" x2="6.01" y2="13"></line>
+                <line x1="18" y1="13" x2="18.01" y2="13"></line>
+                <line x1="9" y1="15" x2="15" y2="15"></line>
               </svg>
             </button>
             <button id="btn-send" class="send-circle-btn" aria-label="发送">
@@ -295,6 +314,6 @@
     </div>
   </div>
 
-  <script type="module" src="/otty/app.js?v=17"></script>
+  <script type="module" src="/otty/app.js?v=18"></script>
 </body>
 </html>

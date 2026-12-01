@@ -181,6 +181,7 @@ const el = {
   btnVoiceDone: document.getElementById("btn-voice-done"),
   btnDelivery: document.getElementById("btn-delivery"),
   btnVoice: document.getElementById("btn-voice"),
+  btnVoiceHold: document.getElementById("btn-voice-hold"),
   msgInput: document.getElementById("msg-input"),
   btnSend: document.getElementById("btn-send"),
   toast: document.getElementById("toast"),
@@ -833,6 +834,8 @@ function renderTabs() {
     el.keypadDrawer.classList.add("hidden");
     el.msgInput.disabled = true;
     if (el.btnVoice) el.btnVoice.disabled = true;
+    if (el.btnVoiceHold) el.btnVoiceHold.disabled = true;
+    setVoiceMode(false);
     el.btnSend.disabled = true;
     el.msgInput.placeholder = inst ? "暂无可用会话" : "请先添加电脑实例";
     return;
@@ -866,7 +869,11 @@ function renderTabs() {
   const canInput = active.writable && !isAwaiting && !voiceTranscribing;
   el.msgInput.disabled = !canInput;
   if (el.btnVoice) el.btnVoice.disabled = !canInput;
+  if (el.btnVoiceHold) el.btnVoiceHold.disabled = !canInput;
   el.btnSend.disabled = !canInput;
+  if (!canInput && !voiceTranscribing && !voiceRec && !voicePress) {
+    setVoiceMode(false);
+  }
   if (voiceTranscribing) {
     el.msgInput.placeholder = "⏳ 正在识别...";
   } else if (active.protected) {
@@ -941,6 +948,11 @@ function renderScreen() {
 async function selectTab(tabId) {
   const inst = currentInstance();
   if (!inst) return;
+  if (voicePress || voiceRec) {
+    abortActiveVoice();
+  } else {
+    setVoiceMode(false);
+  }
   const prev = inst.activeTabId;
   if (prev) {
     inputByKey[tabScopeKey(prev, inst.key)] = el.msgInput.value;
@@ -980,6 +992,8 @@ function switchInstance(targetKey, { silent = false } = {}) {
   // 安全中断正在进行的语音录音，防止识别结果跨实例写入
   if (voicePress || voiceRec) {
     abortActiveVoice();
+  } else {
+    setVoiceMode(false);
   }
 
   switchEpoch += 1;
@@ -1976,10 +1990,10 @@ el.msgInput.addEventListener("keydown", (e) => {
 el.btnSend.addEventListener("click", sendMessage);
 
 // ---------------------------------------------------------------------------
-// 语音输入：独立麦克风按钮触发，彻底避免与输入框原生复制/粘贴/选词手势冲突
-// 支持两种方式：
-// 1. 按住说话：按下立即录音，上滑取消，松手识别填入输入框
-// 2. 轻点免持：轻点一下进入连续录音，说完点击「完成识别」或再点麦克风结束
+// 语音输入：微信式切换交互
+// 1. 点击麦克风按钮 → 输入框切换为大尺寸胶囊按钮「按住 说话」
+// 2. 按住胶囊按钮说话，上滑取消，松手立即切回输入框并将识别文本拼接到已有内容末尾
+// 3. 轻点胶囊按钮可进入免持录音模式，完成后同样切回输入框并拼接，支持反复拼接
 // 录音在浏览器内编码为 16kHz 单声道 WAV，经鉴权的 /api/v1/asr 接口识别
 // ---------------------------------------------------------------------------
 const VOICE_SAMPLE_RATE = 16000;
@@ -1990,23 +2004,53 @@ const VOICE_TAP_MOVE_PX = 20;
 const VOICE_CANCEL_DISTANCE = 60;
 const VOICE_PERM_DELAY_MS = 1500;
 
+let voiceMode = false;
 let voiceRec = null;
 let voicePress = null;
+
+function setVoiceMode(enabled) {
+  const next = Boolean(enabled);
+  if (voiceMode === next) return;
+  voiceMode = next;
+  el.composerPill.classList.toggle("voice-mode", voiceMode);
+  el.btnVoiceHold?.classList.toggle("hidden", !voiceMode);
+  el.btnVoice?.classList.toggle("active", voiceMode);
+  el.btnVoice?.querySelector(".icon-mic")?.classList.toggle("hidden", voiceMode);
+  el.btnVoice?.querySelector(".icon-keyboard")?.classList.toggle("hidden", !voiceMode);
+  if (el.btnVoice) {
+    el.btnVoice.setAttribute("aria-label", voiceMode ? "切回文字输入" : "切换语音输入");
+    el.btnVoice.title = voiceMode ? "切回文字输入" : "点击切换到语音输入";
+  }
+  if (voiceMode) {
+    try {
+      el.msgInput.blur();
+    } catch {
+      // Ignore
+    }
+  } else {
+    autoResizeInput();
+  }
+}
 
 function updateVoiceUi(phase) {
   el.composerPill.classList.remove("recording", "cancel");
   el.btnVoice?.classList.remove("recording", "cancel");
+  el.btnVoiceHold?.classList.remove("recording", "cancel");
   el.voiceOverlay.classList.remove("cancel", "hands-free");
   el.voiceActions?.classList.add("hidden");
 
   if (phase === "recording") {
     el.composerPill.classList.add("recording");
     el.btnVoice?.classList.add("recording");
+    el.btnVoiceHold?.classList.add("recording");
+    if (el.btnVoiceHold) el.btnVoiceHold.textContent = "松开 结束";
     el.voiceHint.textContent = "松开 识别，上滑 取消";
     el.voiceOverlay.classList.remove("hidden");
   } else if (phase === "hands-free") {
     el.composerPill.classList.add("recording");
     el.btnVoice?.classList.add("recording");
+    el.btnVoiceHold?.classList.add("recording");
+    if (el.btnVoiceHold) el.btnVoiceHold.textContent = "点击 完成识别";
     el.voiceHint.textContent = "免持录音中，说完点击完成";
     el.voiceOverlay.classList.add("hands-free");
     el.voiceActions?.classList.remove("hidden");
@@ -2014,10 +2058,13 @@ function updateVoiceUi(phase) {
   } else if (phase === "cancel") {
     el.composerPill.classList.add("cancel");
     el.btnVoice?.classList.add("cancel");
+    el.btnVoiceHold?.classList.add("cancel");
+    if (el.btnVoiceHold) el.btnVoiceHold.textContent = "松开 取消";
     el.voiceHint.textContent = "松开手指，取消发送";
     el.voiceOverlay.classList.add("cancel");
     el.voiceOverlay.classList.remove("hidden");
   } else {
+    if (el.btnVoiceHold) el.btnVoiceHold.textContent = "按住 说话";
     el.voiceOverlay.classList.add("hidden");
   }
 }
@@ -2139,18 +2186,26 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
+function joinVoiceText(base, addition) {
+  if (!base) return addition;
+  if (!addition) return base;
+  if (/\s$/.test(base) || /^\s/.test(addition)) return base + addition;
+  const cjkEnd = /[\u4e00-\u9fff，。！？；：、（）《》【】“”‘’]$/.test(base);
+  const cjkStart = /^[\u4e00-\u9fff，。！？；：、（）《》【】“”‘’]/.test(addition);
+  return base + (cjkEnd && cjkStart ? "" : " ") + addition;
+}
+
 function applyVoiceResult(instKey, tabId, text) {
   const scopeKey = tabScopeKey(tabId, instKey);
   const isCurrentTarget = instKey === state.activeInstanceKey && tabId === activeTabId();
   const base = isCurrentTarget ? el.msgInput.value : inputByKey[scopeKey] || "";
-  const joiner = base && !/\s$/.test(base) ? " " : "";
-  const next = base + joiner + text;
+  const next = joinVoiceText(base, text);
   voiceDraftByKey[scopeKey] = true;
   inputByKey[scopeKey] = next;
   if (isCurrentTarget) {
     el.msgInput.value = next;
     autoResizeInput();
-    el.msgInput.focus();
+    el.msgInput.scrollTop = el.msgInput.scrollHeight;
   }
 }
 
@@ -2160,6 +2215,7 @@ function abortActiveVoice() {
   voiceRec = null;
   if (rec) stopVoiceRecording(rec);
   updateVoiceUi("idle");
+  setVoiceMode(false);
 }
 
 async function finishVoice(cancelled) {
@@ -2169,10 +2225,13 @@ async function finishVoice(cancelled) {
   voiceRec = null;
   if (!rec) {
     updateVoiceUi("idle");
+    setVoiceMode(false);
     return;
   }
   stopVoiceRecording(rec);
   const duration = Date.now() - rec.startedAt;
+  // 松开/结束录音后立即切回文字输入框，方便查看并反复拼接
+  setVoiceMode(false);
   if (cancelled) {
     updateVoiceUi("idle");
     showToast("已取消语音输入");
@@ -2188,8 +2247,10 @@ async function finishVoice(cancelled) {
   const inst = getInstanceByKey(instKey);
   const tabId = press?.tabId || activeTabId();
   voiceTranscribing = true;
+  el.composerPill.classList.add("transcribing");
   updateVoiceUi("idle");
   renderTabs();
+  showToast("⏳ 正在识别...");
   try {
     const samples = downsampleBuffer(rec.chunks, rec.inputRate, VOICE_SAMPLE_RATE);
     const wav = encodeWav(samples, VOICE_SAMPLE_RATE);
@@ -2203,12 +2264,13 @@ async function finishVoice(cancelled) {
       showToast("没有识别到内容，请再说一次", true);
     } else {
       applyVoiceResult(instKey, tabId, text);
-      showToast("识别完成，可修改后发送");
+      showToast("已拼接到输入框，可继续语音或发送");
     }
   } catch (err) {
     showToast(`语音识别失败：${err.message}`, true);
   } finally {
     voiceTranscribing = false;
+    el.composerPill.classList.remove("transcribing");
     renderTabs();
   }
 }
@@ -2277,7 +2339,7 @@ async function beginVoiceSession(e) {
     voicePress = null;
     updateVoiceUi("idle");
     if (!press.cancel) {
-      showToast("麦克风已就绪，请再次按住或轻点麦克风说话");
+      showToast("麦克风已就绪，请再次按住说话");
     }
     return;
   }
@@ -2286,27 +2348,53 @@ async function beginVoiceSession(e) {
 }
 
 if (el.btnVoice) {
-  el.btnVoice.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-  });
-
-  el.btnVoice.addEventListener("pointerdown", (e) => {
-    if (e.button !== undefined && e.button !== 0) return;
-    e.preventDefault();
-
-    // 免持录音中再次点击麦克风按钮 → 结束并识别
+  el.btnVoice.addEventListener("click", () => {
+    if (voiceTranscribing) return;
+    // 免持录音中点击右侧切换按钮 → 结束并识别
     if (voicePress?.handsFree) {
       if (voiceRec) {
         finishVoice(false);
       } else {
-        voicePress = null;
-        updateVoiceUi("idle");
+        abortActiveVoice();
+      }
+      return;
+    }
+    if (voiceMode) {
+      if (voicePress || voiceRec) {
+        abortActiveVoice();
+      } else {
+        setVoiceMode(false);
+      }
+      return;
+    }
+    const inst = currentInstance();
+    const active = currentTab();
+    if (!inst || !active || !active.writable || active.agent_state === "awaiting") return;
+    setVoiceMode(true);
+  });
+}
+
+if (el.btnVoiceHold) {
+  el.btnVoiceHold.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+  });
+
+  el.btnVoiceHold.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+
+    // 免持录音中再次点击大胶囊按钮 → 结束并识别
+    if (voicePress?.handsFree) {
+      if (voiceRec) {
+        finishVoice(false);
+      } else {
+        abortActiveVoice();
       }
       return;
     }
 
     try {
-      el.btnVoice.setPointerCapture?.(e.pointerId);
+      el.btnVoiceHold.setPointerCapture?.(e.pointerId);
     } catch {
       // Ignore pointer capture errors
     }
@@ -2319,8 +2407,7 @@ el.btnVoiceCancel?.addEventListener("click", () => {
   if (voiceRec) {
     finishVoice(true);
   } else {
-    voicePress = null;
-    updateVoiceUi("idle");
+    abortActiveVoice();
     showToast("已取消语音输入");
   }
 });
@@ -2330,8 +2417,7 @@ el.btnVoiceDone?.addEventListener("click", () => {
   if (voiceRec) {
     finishVoice(false);
   } else {
-    voicePress = null;
-    updateVoiceUi("idle");
+    abortActiveVoice();
   }
 });
 
@@ -2356,8 +2442,8 @@ function handleVoicePointerEnd(e, cancelled) {
   if (e && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
 
   try {
-    if (e?.pointerId !== undefined && el.btnVoice?.hasPointerCapture?.(e.pointerId)) {
-      el.btnVoice.releasePointerCapture(e.pointerId);
+    if (e?.pointerId !== undefined && el.btnVoiceHold?.hasPointerCapture?.(e.pointerId)) {
+      el.btnVoiceHold.releasePointerCapture(e.pointerId);
     }
   } catch {
     // Ignore
@@ -2371,8 +2457,7 @@ function handleVoicePointerEnd(e, cancelled) {
 
   if (cancelled || press.cancel) {
     if (!voiceRec) {
-      voicePress = null;
-      updateVoiceUi("idle");
+      abortActiveVoice();
       showToast("已取消语音输入");
       return;
     }
@@ -2399,13 +2484,16 @@ window.addEventListener("pointerup", (e) => handleVoicePointerEnd(e, false));
 window.addEventListener("pointercancel", (e) => handleVoicePointerEnd(e, true));
 
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && voicePress?.handsFree) {
-    if (voiceRec) {
-      finishVoice(true);
-    } else {
-      voicePress = null;
-      updateVoiceUi("idle");
-      showToast("已取消语音输入");
+  if (e.key === "Escape") {
+    if (voicePress?.handsFree) {
+      if (voiceRec) {
+        finishVoice(true);
+      } else {
+        abortActiveVoice();
+        showToast("已取消语音输入");
+      }
+    } else if (voiceMode && !voicePress && !voiceRec) {
+      setVoiceMode(false);
     }
   }
 });
