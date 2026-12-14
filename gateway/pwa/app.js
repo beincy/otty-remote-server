@@ -174,11 +174,21 @@ const el = {
   btnToggleKeys: document.getElementById("btn-toggle-keys"),
   composerPill: document.getElementById("composer-pill"),
   voiceOverlay: document.getElementById("voice-overlay"),
+  voiceZoneUp: document.getElementById("voice-zone-up"),
+  voiceZoneDown: document.getElementById("voice-zone-down"),
   voiceTimer: document.getElementById("voice-timer"),
   voiceHint: document.getElementById("voice-hint"),
   voiceActions: document.getElementById("voice-actions"),
   btnVoiceCancel: document.getElementById("btn-voice-cancel"),
   btnVoiceDone: document.getElementById("btn-voice-done"),
+  skillWheelLayer: document.getElementById("skill-wheel-layer"),
+  skillWheelBackdrop: document.getElementById("skill-wheel-backdrop"),
+  skillWheel: document.getElementById("skill-wheel"),
+  skillWheelRing: document.getElementById("skill-wheel-ring"),
+  skillWheelItems: document.getElementById("skill-wheel-items"),
+  skillWheelVoice: document.getElementById("skill-wheel-voice"),
+  skillWheelNavHud: document.getElementById("skill-wheel-nav-hud"),
+  skillWheelNavText: document.getElementById("skill-wheel-nav-text"),
   btnDelivery: document.getElementById("btn-delivery"),
   btnVoice: document.getElementById("btn-voice"),
   btnVoiceHold: document.getElementById("btn-voice-hold"),
@@ -838,6 +848,7 @@ function renderTabs() {
     setVoiceMode(false);
     el.btnSend.disabled = true;
     el.msgInput.placeholder = inst ? "暂无可用会话" : "请先添加电脑实例";
+    updateSkillWheelMeta();
     return;
   }
 
@@ -885,6 +896,7 @@ function renderTabs() {
   } else {
     el.msgInput.placeholder = "输入指令...";
   }
+  updateSkillWheelMeta();
 }
 
 function isNearBottom() {
@@ -2002,6 +2014,7 @@ const VOICE_MIN_MS = 400;
 const VOICE_TAP_MS = 280;
 const VOICE_TAP_MOVE_PX = 20;
 const VOICE_CANCEL_DISTANCE = 60;
+const VOICE_WHEEL_SLIDE_DISTANCE = 52;
 const VOICE_PERM_DELAY_MS = 1500;
 
 let voiceMode = false;
@@ -2032,12 +2045,36 @@ function setVoiceMode(enabled) {
   }
 }
 
-function updateVoiceUi(phase) {
+function updateVoiceUi(phase, { wheelMode = false } = {}) {
+  const isWheel = Boolean(wheelMode || voicePress?.wheelMode);
   el.composerPill.classList.remove("recording", "cancel");
   el.btnVoice?.classList.remove("recording", "cancel");
   el.btnVoiceHold?.classList.remove("recording", "cancel");
-  el.voiceOverlay.classList.remove("cancel", "hands-free");
+  el.skillWheelVoice?.classList.remove("recording", "send", "cancel");
+  el.voiceOverlay.classList.remove("cancel", "hands-free", "send", "wheel-voice");
   el.voiceActions?.classList.add("hidden");
+  el.voiceZoneUp?.classList.add("hidden");
+  el.voiceZoneDown?.classList.add("hidden");
+
+  if (isWheel && phase !== "idle") {
+    el.voiceOverlay.classList.add("wheel-voice");
+    el.voiceZoneUp?.classList.remove("hidden");
+    el.voiceZoneDown?.classList.remove("hidden");
+    if (phase === "send") {
+      el.skillWheelVoice?.classList.add("send");
+      el.voiceOverlay.classList.add("send");
+      el.voiceHint.textContent = "松开 直接发送";
+    } else if (phase === "cancel") {
+      el.skillWheelVoice?.classList.add("cancel");
+      el.voiceOverlay.classList.add("cancel");
+      el.voiceHint.textContent = "松开 取消录音";
+    } else {
+      el.skillWheelVoice?.classList.add("recording");
+      el.voiceHint.textContent = "松开 填入草稿";
+    }
+    el.voiceOverlay.classList.remove("hidden");
+    return;
+  }
 
   if (phase === "recording") {
     el.composerPill.classList.add("recording");
@@ -2218,7 +2255,77 @@ function abortActiveVoice() {
   setVoiceMode(false);
 }
 
-async function finishVoice(cancelled) {
+async function sendVoiceTextDirectly(instKey, tabId, text) {
+  const inst = getInstanceByKey(instKey);
+  const tab = inst ? activeTabs(instKey).find((t) => t.id === tabId) : null;
+  if (!inst || !tab || !tab.writable) {
+    applyVoiceResult(instKey, tabId, text);
+    showToast("当前会话不可直接发送，已填入草稿", true);
+    return;
+  }
+  if (tab.agent_state === "awaiting") {
+    applyVoiceResult(instKey, tabId, text);
+    showToast("Agent 正在等待确认，已填入草稿", true);
+    return;
+  }
+  const scopeKey = tabScopeKey(tabId, instKey);
+  const isCurrentTarget = instKey === state.activeInstanceKey && tabId === activeTabId();
+  const existing = isCurrentTarget ? el.msgInput.value : inputByKey[scopeKey] || "";
+  const combined = joinVoiceText(existing, text);
+  const synced = syncedByKey[scopeKey] || "";
+  const epoch = switchEpoch;
+  try {
+    if (shouldStreamTab(tab) || synced.length > 0) {
+      const { backspaces, text: delta } = computeStreamDiff(synced, combined);
+      const page = await apiRequest(`/tabs/${encodeURIComponent(tabId)}/type`, {
+        method: "POST",
+        instance: inst,
+        body: {
+          backspaces,
+          text: delta,
+          submit: true,
+          settle_ms: 85,
+          limit: 60,
+        },
+      });
+      syncedByKey[scopeKey] = "";
+      inputByKey[scopeKey] = "";
+      delete voiceDraftByKey[scopeKey];
+      if (isCurrentTarget) {
+        el.msgInput.value = "";
+        autoResizeInput();
+      }
+      applyScreenPage(tabId, page, instKey);
+    } else {
+      const delivery = state.inputMode === "now" ? "now" : "queue";
+      await apiRequest(`/tabs/${encodeURIComponent(tabId)}/messages`, {
+        method: "POST",
+        instance: inst,
+        body: { text: combined, delivery },
+      });
+      syncedByKey[scopeKey] = "";
+      inputByKey[scopeKey] = "";
+      delete voiceDraftByKey[scopeKey];
+      if (isCurrentTarget) {
+        el.msgInput.value = "";
+        autoResizeInput();
+      }
+    }
+    stickToBottom = true;
+    showToast("已语音发送");
+    setTimeout(() => {
+      if (epoch === switchEpoch) fetchLatestScreen(tabId);
+    }, 350);
+    setTimeout(() => {
+      if (epoch === switchEpoch) fetchTabs();
+    }, 900);
+  } catch (err) {
+    applyVoiceResult(instKey, tabId, text);
+    showToast(`直接发送失败，已保留为草稿：${err.message}`, true);
+  }
+}
+
+async function finishVoice(cancelled, { directSend = false } = {}) {
   const press = voicePress;
   voicePress = null;
   const rec = voiceRec;
@@ -2250,7 +2357,7 @@ async function finishVoice(cancelled) {
   el.composerPill.classList.add("transcribing");
   updateVoiceUi("idle");
   renderTabs();
-  showToast("⏳ 正在识别...");
+  showToast(directSend ? "⏳ 正在识别并发送..." : "⏳ 正在识别...");
   try {
     const samples = downsampleBuffer(rec.chunks, rec.inputRate, VOICE_SAMPLE_RATE);
     const wav = encodeWav(samples, VOICE_SAMPLE_RATE);
@@ -2262,9 +2369,11 @@ async function finishVoice(cancelled) {
     const text = (result?.text || "").trim();
     if (!text) {
       showToast("没有识别到内容，请再说一次", true);
+    } else if (directSend) {
+      await sendVoiceTextDirectly(instKey, tabId, text);
     } else {
       applyVoiceResult(instKey, tabId, text);
-      showToast("已拼接到输入框，可继续语音或发送");
+      showToast("已填入草稿，可修改或继续语音");
     }
   } catch (err) {
     showToast(`语音识别失败：${err.message}`, true);
@@ -2281,15 +2390,26 @@ function attachVoiceRecTimer(rec) {
     el.voiceTimer.textContent = formatVoiceTime(elapsed);
     if (elapsed >= VOICE_MAX_MS) {
       showToast("已达到 60 秒上限，自动识别");
-      finishVoice(false);
+      finishVoice(false, { directSend: voicePress?.wheelAction === "send" });
     }
   }, 200);
 }
 
-async function beginVoiceSession(e) {
+async function beginVoiceSession(e, { wheelMode = false } = {}) {
   const inst = currentInstance();
   const active = currentTab();
-  if (!inst || !active || !active.writable || active.agent_state === "awaiting") return;
+  if (!inst || !active) {
+    if (wheelMode) showToast("请先选择一个会话", true);
+    return;
+  }
+  if (!active.writable) {
+    if (wheelMode) showToast("当前会话不可写入", true);
+    return;
+  }
+  if (active.agent_state === "awaiting") {
+    if (wheelMode) showToast("Agent 正在等待确认，请使用上下/回车/Esc", true);
+    return;
+  }
   if (voiceRec || voicePress || voiceTranscribing) return;
 
   clearTimeout(streamTimer);
@@ -2307,11 +2427,13 @@ async function beginVoiceSession(e) {
     cancel: false,
     handsFree: false,
     released: false,
+    wheelMode,
+    wheelAction: "draft",
     instanceKey: inst.key,
     tabId: active.id,
   };
   voicePress = press;
-  updateVoiceUi("recording");
+  updateVoiceUi("recording", { wheelMode });
   el.voiceTimer.textContent = "0:00";
   if (navigator.vibrate) navigator.vibrate(15);
 
@@ -2329,7 +2451,7 @@ async function beginVoiceSession(e) {
   }
   if (press.released) {
     // 若首次请求麦克风权限弹框耗时过长，避免后台静默录音
-    if (press.handsFree && !press.cancel && Date.now() - press.downAt <= VOICE_PERM_DELAY_MS) {
+    if (!press.wheelMode && press.handsFree && !press.cancel && Date.now() - press.downAt <= VOICE_PERM_DELAY_MS) {
       voiceRec = rec;
       attachVoiceRecTimer(rec);
       updateVoiceUi("hands-free");
@@ -2426,6 +2548,22 @@ window.addEventListener(
   (e) => {
     const press = voicePress;
     if (!press || press.handsFree || e.pointerId !== press.pointerId) return;
+    if (press.wheelMode) {
+      const dy = e.clientY - press.startY;
+      const nextAction =
+        dy < -VOICE_WHEEL_SLIDE_DISTANCE
+          ? "send"
+          : dy > VOICE_WHEEL_SLIDE_DISTANCE
+            ? "cancel"
+            : "draft";
+      if (nextAction !== press.wheelAction) {
+        press.wheelAction = nextAction;
+        press.cancel = nextAction === "cancel";
+        updateVoiceUi(nextAction === "draft" ? "recording" : nextAction, { wheelMode: true });
+        if (navigator.vibrate) navigator.vibrate(12);
+      }
+      return;
+    }
     const shouldCancel = press.startY - e.clientY > VOICE_CANCEL_DISTANCE;
     if (shouldCancel !== press.cancel) {
       press.cancel = shouldCancel;
@@ -2441,9 +2579,10 @@ function handleVoicePointerEnd(e, cancelled) {
   if (!press || press.handsFree) return;
   if (e && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
 
+  const captureEl = press.wheelMode ? el.skillWheelVoice : el.btnVoiceHold;
   try {
-    if (e?.pointerId !== undefined && el.btnVoiceHold?.hasPointerCapture?.(e.pointerId)) {
-      el.btnVoiceHold.releasePointerCapture(e.pointerId);
+    if (e?.pointerId !== undefined && captureEl?.hasPointerCapture?.(e.pointerId)) {
+      captureEl.releasePointerCapture(e.pointerId);
     }
   } catch {
     // Ignore
@@ -2455,13 +2594,32 @@ function handleVoicePointerEnd(e, cancelled) {
     ? Math.hypot((e.clientX ?? press.startX) - press.startX, (e.clientY ?? press.startY) - press.startY)
     : 0;
 
-  if (cancelled || press.cancel) {
+  if (cancelled || press.cancel || press.wheelAction === "cancel") {
     if (!voiceRec) {
       abortActiveVoice();
       showToast("已取消语音输入");
       return;
     }
     finishVoice(true);
+    return;
+  }
+
+  if (press.wheelMode) {
+    if (heldMs < VOICE_TAP_MS && movedDist < VOICE_TAP_MOVE_PX) {
+      if (voiceRec) {
+        stopVoiceRecording(voiceRec);
+        voiceRec = null;
+      }
+      voicePress = null;
+      updateVoiceUi("idle");
+      showToast("按住说话：上滑发送 · 松手入草稿 · 下滑取消");
+      return;
+    }
+    if (!voiceRec) {
+      updateVoiceUi("idle");
+      return;
+    }
+    finishVoice(false, { directSend: press.wheelAction === "send" });
     return;
   }
 
@@ -2483,6 +2641,767 @@ function handleVoicePointerEnd(e, cancelled) {
 window.addEventListener("pointerup", (e) => handleVoicePointerEnd(e, false));
 window.addEventListener("pointercancel", (e) => handleVoicePointerEnd(e, true));
 
+// ---------------------------------------------------------------------------
+// 侧边半透明技能轮盘（主界面右滑→左侧呼出 / 左滑→右侧呼出）
+// 支持：
+// 1. 中心半圆「按住语音」：上滑直接发送 / 原地松手填入草稿 / 下滑取消
+// 2. 外圈半透明可拨动技能环：Esc、打断(Ctrl+C)、上下控制(按住或点击后上下滑)、回车、额度查询(分 Agent 适配直发)
+// 3. 往回滑向边缘或点击空白处收起
+// ---------------------------------------------------------------------------
+const WHEEL_ITEM_RADIUS = 116;
+const WHEEL_STEP_DEG = 36;
+const WHEEL_NAV_STEP_PX = 26;
+
+const SKILL_WHEEL_DEFS = [
+  { id: "esc", icon: "⎋", label: "Esc", variant: "" },
+  { id: "interrupt", icon: "⚡", label: "打断", variant: "danger" },
+  { id: "nav", icon: "⇅", label: "上下", variant: "" },
+  { id: "enter", icon: "↵", label: "回车", variant: "primary" },
+  { id: "quota", icon: "◎", label: "额度", variant: "" },
+];
+
+const wheelState = {
+  open: false,
+  side: "right",
+  rotationDeg: 0,
+  lastDetent: 0,
+  navLocked: false,
+  closeTimer: null,
+  hudTimer: null,
+  inertiaRaf: 0,
+  buttons: new Map(),
+};
+
+let navKeyQueue = [];
+let navKeyBusy = false;
+
+function enqueueNavKey(keyName) {
+  if (navKeyQueue.length >= 8) {
+    navKeyQueue.shift();
+  }
+  navKeyQueue.push(keyName);
+  if (!navKeyBusy) {
+    drainNavKeyQueue();
+  }
+}
+
+async function drainNavKeyQueue() {
+  if (navKeyBusy) return;
+  navKeyBusy = true;
+  try {
+    while (navKeyQueue.length) {
+      const nextKey = navKeyQueue.shift();
+      await sendKey(nextKey);
+    }
+  } finally {
+    navKeyBusy = false;
+  }
+}
+
+function getAgentQuotaSpec(tab) {
+  if (!tab) return { command: "", sub: "额度", agentLabel: "", supported: false };
+  const haystack = [tab.agent, tab.process, tab.title]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  if (haystack.includes("claude")) {
+    return { command: "/usage", sub: "/usage", agentLabel: "Claude", supported: true };
+  }
+  if (haystack.includes("codex")) {
+    return { command: "/status", sub: "/status", agentLabel: "Codex", supported: true };
+  }
+  if (haystack.includes("agy") || haystack.includes("antigravity")) {
+    return { command: "/usage", sub: "/usage", agentLabel: "Antigravity", supported: true };
+  }
+  if (haystack.includes("gemini")) {
+    return { command: "/stats", sub: "/stats", agentLabel: "Gemini", supported: true };
+  }
+  if (haystack.includes("opencode")) {
+    return { command: "/status", sub: "/status", agentLabel: "OpenCode", supported: true };
+  }
+  if (tab.agent) {
+    return { command: "/usage", sub: "/usage", agentLabel: tab.agent, supported: true };
+  }
+  return { command: "", sub: "额度", agentLabel: "", supported: false };
+}
+
+async function sendQuotaQuery() {
+  const inst = currentInstance();
+  const active = currentTab();
+  if (!inst || !active) {
+    showToast("请先选择一个会话", true);
+    return;
+  }
+  if (!active.writable) {
+    showToast("当前会话不可写入", true);
+    return;
+  }
+  if (active.agent_state === "awaiting") {
+    showToast("Agent 正在等待确认，请先回应或按 Esc", true);
+    return;
+  }
+  const spec = getAgentQuotaSpec(active);
+  if (!spec.supported || !spec.command) {
+    showToast("当前为普通终端，无 Agent 额度查询命令", true);
+    return;
+  }
+  const epoch = switchEpoch;
+  const scopeKey = tabScopeKey(active.id, inst.key);
+  const synced = syncedByKey[scopeKey] || "";
+  if (navigator.vibrate) navigator.vibrate(12);
+  try {
+    const page = await apiRequest(`/tabs/${encodeURIComponent(active.id)}/type`, {
+      method: "POST",
+      instance: inst,
+      body: {
+        backspaces: Array.from(synced).length,
+        text: spec.command,
+        submit: true,
+        settle_ms: 180,
+        limit: 60,
+      },
+    });
+    if (epoch !== switchEpoch) return;
+    syncedByKey[scopeKey] = "";
+    inputByKey[scopeKey] = "";
+    delete voiceDraftByKey[scopeKey];
+    el.msgInput.value = "";
+    autoResizeInput();
+    stickToBottom = true;
+    applyScreenPage(active.id, page, inst.key);
+    showToast(`已查询 ${spec.agentLabel} 额度 (${spec.command})`);
+    setTimeout(() => {
+      if (epoch === switchEpoch) fetchLatestScreen(active.id);
+    }, 400);
+    setTimeout(() => {
+      if (epoch === switchEpoch) fetchLatestScreen(active.id);
+    }, 1100);
+  } catch (err) {
+    if (epoch === switchEpoch) showToast(`查询额度失败：${err.message}`, true);
+  }
+}
+
+function wrapWheelAngle(deg) {
+  let a = (((deg + 90) % 180) + 180) % 180 - 90;
+  if (a <= -90) a += 180;
+  return a;
+}
+
+function stopWheelInertia() {
+  if (wheelState.inertiaRaf) {
+    cancelAnimationFrame(wheelState.inertiaRaf);
+    wheelState.inertiaRaf = 0;
+  }
+}
+
+function updateSkillWheelMeta() {
+  const quotaBtn = wheelState.buttons.get("quota");
+  if (!quotaBtn) return;
+  const subEl = quotaBtn.querySelector(".skill-item-sub");
+  if (!subEl) return;
+  const spec = getAgentQuotaSpec(currentTab());
+  subEl.textContent = spec.supported ? spec.sub : "";
+  subEl.classList.toggle("hidden", !spec.supported);
+}
+
+function setWheelNavLocked(locked) {
+  wheelState.navLocked = Boolean(locked);
+  const navBtn = wheelState.buttons.get("nav");
+  navBtn?.classList.toggle("nav-active", wheelState.navLocked);
+  clearTimeout(wheelState.hudTimer);
+  if (wheelState.navLocked) {
+    el.skillWheelNavHud?.classList.remove("hidden", "dir-up", "dir-down");
+    if (el.skillWheelNavText) el.skillWheelNavText.textContent = "上下滑动 · 点空白退出";
+  } else {
+    el.skillWheelNavHud?.classList.add("hidden");
+    el.skillWheelNavHud?.classList.remove("dir-up", "dir-down");
+  }
+}
+
+function flashNavHud(direction, count = 1) {
+  if (!el.skillWheelNavHud) return;
+  clearTimeout(wheelState.hudTimer);
+  el.skillWheelNavHud.classList.remove("hidden", "dir-up", "dir-down");
+  el.skillWheelNavHud.classList.add(direction === "Up" ? "dir-up" : "dir-down");
+  if (el.skillWheelNavText) {
+    el.skillWheelNavText.textContent =
+      direction === "Up" ? `上移 ↑${count > 1 ? ` ×${count}` : ""}` : `下移 ↓${count > 1 ? ` ×${count}` : ""}`;
+  }
+  wheelState.hudTimer = setTimeout(() => {
+    if (wheelState.navLocked) {
+      el.skillWheelNavHud?.classList.remove("dir-up", "dir-down");
+      if (el.skillWheelNavText) el.skillWheelNavText.textContent = "上下滑动 · 点空白退出";
+    } else {
+      el.skillWheelNavHud?.classList.add("hidden");
+      el.skillWheelNavHud?.classList.remove("dir-up", "dir-down");
+    }
+  }, 420);
+}
+
+function layoutSkillWheelItems() {
+  const dir = wheelState.side === "left" ? 1 : -1;
+  SKILL_WHEEL_DEFS.forEach((def, idx) => {
+    const btn = wheelState.buttons.get(def.id);
+    if (!btn) return;
+    const baseAngle = (idx - 2) * WHEEL_STEP_DEG;
+    const angle = wrapWheelAngle(baseAngle + wheelState.rotationDeg);
+    const rad = (angle * Math.PI) / 180;
+    const x = dir * WHEEL_ITEM_RADIUS * Math.cos(rad);
+    const y = WHEEL_ITEM_RADIUS * Math.sin(rad);
+    const absA = Math.abs(angle);
+    const opacity = absA > 74 ? Math.max(0.14, 1 - (absA - 74) / 16) : 1;
+    const scale = absA < 18 ? 1.07 - (absA / 18) * 0.07 : absA > 74 ? 0.88 : 1;
+    btn.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`;
+    btn.style.opacity = opacity.toFixed(2);
+    btn.classList.toggle("focused", absA < 18);
+  });
+}
+
+function initSkillWheelDom() {
+  if (!el.skillWheelItems) return;
+  el.skillWheelItems.innerHTML = "";
+  wheelState.buttons.clear();
+  SKILL_WHEEL_DEFS.forEach((def) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `skill-wheel-item${def.variant ? ` ${def.variant}` : ""}`;
+    btn.dataset.skill = def.id;
+    btn.setAttribute("aria-label", def.label);
+
+    const icon = document.createElement("span");
+    icon.className = "skill-item-icon";
+    icon.textContent = def.icon;
+
+    const label = document.createElement("span");
+    label.className = "skill-item-label";
+    label.textContent = def.label;
+
+    btn.append(icon, label);
+    if (def.id === "quota") {
+      const sub = document.createElement("span");
+      sub.className = "skill-item-sub hidden";
+      btn.appendChild(sub);
+    }
+    el.skillWheelItems.appendChild(btn);
+    wheelState.buttons.set(def.id, btn);
+  });
+  updateSkillWheelMeta();
+  layoutSkillWheelItems();
+}
+
+function snapSkillWheel(initialVelocity = 0) {
+  stopWheelInertia();
+  let velocity = Math.max(-18, Math.min(18, initialVelocity));
+  let snapping = Math.abs(velocity) < 0.8;
+  let targetDeg = Math.round(wheelState.rotationDeg / WHEEL_STEP_DEG) * WHEEL_STEP_DEG;
+
+  const step = () => {
+    if (!snapping) {
+      wheelState.rotationDeg += velocity;
+      velocity *= 0.88;
+      const detent = Math.round(wheelState.rotationDeg / WHEEL_STEP_DEG);
+      if (detent !== wheelState.lastDetent) {
+        wheelState.lastDetent = detent;
+        if (navigator.vibrate) navigator.vibrate(6);
+      }
+      if (Math.abs(velocity) < 0.65) {
+        snapping = true;
+        targetDeg = Math.round(wheelState.rotationDeg / WHEEL_STEP_DEG) * WHEEL_STEP_DEG;
+      }
+    } else {
+      const diff = targetDeg - wheelState.rotationDeg;
+      if (Math.abs(diff) < 0.35) {
+        wheelState.rotationDeg = targetDeg;
+        layoutSkillWheelItems();
+        wheelState.inertiaRaf = 0;
+        return;
+      }
+      wheelState.rotationDeg += diff * 0.24;
+    }
+    layoutSkillWheelItems();
+    wheelState.inertiaRaf = requestAnimationFrame(step);
+  };
+  wheelState.inertiaRaf = requestAnimationFrame(step);
+}
+
+function getWheelCenter() {
+  const rect = el.skillWheel?.getBoundingClientRect();
+  if (!rect) return { cx: 0, cy: window.innerHeight * 0.54 };
+  return {
+    cx: rect.left + rect.width / 2,
+    cy: rect.top + rect.height / 2,
+  };
+}
+
+function canOpenSkillWheel() {
+  if (wheelState.open) return false;
+  if (voicePress || voiceRec || voiceTranscribing) return false;
+  if (el.drawerTabs?.classList.contains("drawer-open")) return false;
+  if (!el.modalNewTab?.classList.contains("hidden")) return false;
+  if (!el.modalSettings?.classList.contains("hidden")) return false;
+  if (!el.modalInstance?.classList.contains("hidden")) return false;
+  if (document.documentElement.classList.contains("keyboard-open")) return false;
+  return true;
+}
+
+function openSkillWheel(side, anchorY = null) {
+  if (!el.skillWheelLayer || !el.skillWheel) return;
+  clearTimeout(wheelState.closeTimer);
+  stopWheelInertia();
+  try {
+    el.msgInput?.blur();
+  } catch {
+    // Ignore
+  }
+
+  wheelState.side = side === "left" ? "left" : "right";
+  wheelState.open = true;
+  setWheelNavLocked(false);
+
+  const vh = window.visualViewport?.height || window.innerHeight;
+  const minY = Math.min(vh * 0.5, 224);
+  const maxY = Math.max(minY, vh - 236);
+  const desiredY = typeof anchorY === "number" && Number.isFinite(anchorY) ? anchorY : vh * 0.56;
+  const clampedY = Math.round(Math.max(minY, Math.min(maxY, desiredY)));
+
+  el.skillWheel.dataset.side = wheelState.side;
+  el.skillWheel.style.setProperty("--wheel-y", `${clampedY}px`);
+  el.skillWheel.style.transform = "";
+  el.skillWheel.classList.remove("dragging-close");
+
+  updateSkillWheelMeta();
+  layoutSkillWheelItems();
+
+  el.skillWheelLayer.classList.remove("hidden");
+  el.skillWheelLayer.setAttribute("aria-hidden", "false");
+  void el.skillWheel.offsetWidth;
+  el.skillWheelLayer.classList.add("open");
+  if (navigator.vibrate) navigator.vibrate(12);
+}
+
+function closeSkillWheel() {
+  if (!el.skillWheelLayer || !el.skillWheel) return;
+  if (!wheelState.open && el.skillWheelLayer.classList.contains("hidden")) return;
+  wheelState.open = false;
+  stopWheelInertia();
+  setWheelNavLocked(false);
+  el.skillWheel.classList.remove("dragging-close");
+  el.skillWheel.style.transform = "";
+  el.skillWheelLayer.classList.remove("open");
+  el.skillWheelLayer.setAttribute("aria-hidden", "true");
+  clearTimeout(wheelState.closeTimer);
+  wheelState.closeTimer = setTimeout(() => {
+    if (!wheelState.open) {
+      el.skillWheelLayer?.classList.add("hidden");
+    }
+  }, 240);
+}
+
+function executeWheelSkill(skillId) {
+  if (skillId === "nav") {
+    setWheelNavLocked(!wheelState.navLocked);
+    if (navigator.vibrate) navigator.vibrate(10);
+    return;
+  }
+  if (skillId === "enter") {
+    setWheelNavLocked(false);
+    sendKey("Enter");
+    return;
+  }
+  if (skillId === "esc") {
+    setWheelNavLocked(false);
+    sendKey("Esc");
+    showToast("已发送 Esc");
+    return;
+  }
+  if (skillId === "interrupt") {
+    setWheelNavLocked(false);
+    sendKey("Ctrl+C");
+    showToast("已发送打断 (Ctrl+C)");
+    return;
+  }
+  if (skillId === "quota") {
+    setWheelNavLocked(false);
+    sendQuotaQuery();
+  }
+}
+
+initSkillWheelDom();
+
+// 1) 主界面横向滑动呼出轮盘（右滑 → 左侧出现，左滑 → 右侧出现）
+let viewportSwipe = null;
+
+el.viewport.addEventListener(
+  "touchstart",
+  (e) => {
+    if (e.touches.length !== 1 || !canOpenSkillWheel()) {
+      viewportSwipe = null;
+      return;
+    }
+    const t = e.touches[0];
+    viewportSwipe = {
+      startX: t.clientX,
+      startY: t.clientY,
+      startScrollLeft: el.viewport.scrollLeft,
+      maxScrollLeft: Math.max(0, el.viewport.scrollWidth - el.viewport.clientWidth),
+      aborted: false,
+      triggered: false,
+    };
+  },
+  { passive: true }
+);
+
+el.viewport.addEventListener(
+  "touchmove",
+  (e) => {
+    const sw = viewportSwipe;
+    if (!sw || sw.aborted || sw.triggered || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - sw.startX;
+    const dy = t.clientY - sw.startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+
+    if (absY > 22 && absY > absX) {
+      sw.aborted = true;
+      return;
+    }
+    if (absX < 48 || absX < absY * 1.45) return;
+
+    const sel = window.getSelection?.()?.toString();
+    if (sel) {
+      sw.aborted = true;
+      return;
+    }
+
+    // 横向滚动(nowrap)模式下，仅在已滚到边界或从屏幕边缘起滑时呼出轮盘，避免干扰横向看代码
+    if (!state.wrap && sw.maxScrollLeft > 4) {
+      const edgeZone = 48;
+      const allowRightSwipe = sw.startScrollLeft <= 4 || sw.startX <= edgeZone;
+      const allowLeftSwipe =
+        sw.startScrollLeft >= sw.maxScrollLeft - 4 || sw.startX >= window.innerWidth - edgeZone;
+      if ((dx > 0 && !allowRightSwipe) || (dx < 0 && !allowLeftSwipe)) {
+        sw.aborted = true;
+        return;
+      }
+    }
+
+    sw.triggered = true;
+    // A 方案（抽屉拉出感）：右滑(dx > 0) → 左侧呼出；左滑(dx < 0) → 右侧呼出
+    openSkillWheel(dx > 0 ? "left" : "right", sw.startY);
+  },
+  { passive: true }
+);
+
+el.viewport.addEventListener(
+  "touchend",
+  () => {
+    viewportSwipe = null;
+  },
+  { passive: true }
+);
+el.viewport.addEventListener(
+  "touchcancel",
+  () => {
+    viewportSwipe = null;
+  },
+  { passive: true }
+);
+
+// 2) 轮盘中心半圆「按住语音」（上滑直接发送 / 松手填入草稿 / 下滑取消）
+if (el.skillWheelVoice) {
+  el.skillWheelVoice.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+  });
+
+  el.skillWheelVoice.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setWheelNavLocked(false);
+    try {
+      el.skillWheelVoice.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore pointer capture errors
+    }
+    beginVoiceSession(e, { wheelMode: true });
+  });
+}
+
+// 3) 轮盘外环交互：拨动旋转 / 往回滑收起 / 点按技能 / 上下滑动控制
+let ringGesture = null;
+
+function pointerAngleDeg(clientX, clientY) {
+  const { cx, cy } = getWheelCenter();
+  const dir = wheelState.side === "left" ? 1 : -1;
+  return (Math.atan2(clientY - cy, dir * (clientX - cx)) * 180) / Math.PI;
+}
+
+if (el.skillWheelRing) {
+  el.skillWheelRing.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  el.skillWheelRing.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (!wheelState.open || voicePress || voiceRec) return;
+    e.preventDefault();
+    stopWheelInertia();
+
+    const itemBtn = e.target.closest?.(".skill-wheel-item") || null;
+    const skillId = itemBtn?.dataset?.skill || "";
+    itemBtn?.classList.add("pressed");
+
+    ringGesture = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      lastAngle: pointerAngleDeg(e.clientX, e.clientY),
+      velocity: 0,
+      itemBtn,
+      skillId,
+      mode: "pending", // pending | rotate | dismiss | nav
+      navAnchorY: e.clientY,
+      navCount: 0,
+      lastNavDir: "",
+    };
+
+    try {
+      el.skillWheelRing.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  });
+
+  el.skillWheelRing.addEventListener("pointermove", (e) => {
+    const g = ringGesture;
+    if (!g || e.pointerId !== g.pointerId) return;
+
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const dist = Math.hypot(dx, dy);
+    const towardEdge = wheelState.side === "left" ? -dx : dx;
+
+    if (g.mode === "pending") {
+      if (dist < 10) return;
+      g.itemBtn?.classList.remove("pressed");
+
+      // 优先检测“往回滑向边缘”收起手势
+      if (towardEdge > 18 && absX > absY * 1.35) {
+        g.mode = "dismiss";
+        el.skillWheel?.classList.add("dragging-close");
+      } else if (
+        (g.skillId === "nav" && absY >= absX) ||
+        (wheelState.navLocked && absY > absX * 1.15)
+      ) {
+        g.mode = "nav";
+        g.navAnchorY = g.startY;
+        wheelState.buttons.get("nav")?.classList.add("nav-active");
+      } else {
+        g.mode = "rotate";
+        g.lastAngle = pointerAngleDeg(e.clientX, e.clientY);
+      }
+    }
+
+    if (g.mode === "dismiss") {
+      const pull = Math.max(0, Math.min(180, towardEdge));
+      const tx = wheelState.side === "left" ? -pull : pull;
+      if (el.skillWheel) {
+        el.skillWheel.style.transform = `translate3d(${tx}px, 0, 0)`;
+      }
+      return;
+    }
+
+    if (g.mode === "nav") {
+      while (e.clientY - g.navAnchorY <= -WHEEL_NAV_STEP_PX) {
+        g.navAnchorY -= WHEEL_NAV_STEP_PX;
+        g.navCount = g.lastNavDir === "Up" ? g.navCount + 1 : 1;
+        g.lastNavDir = "Up";
+        enqueueNavKey("Up");
+        flashNavHud("Up", g.navCount);
+      }
+      while (e.clientY - g.navAnchorY >= WHEEL_NAV_STEP_PX) {
+        g.navAnchorY += WHEEL_NAV_STEP_PX;
+        g.navCount = g.lastNavDir === "Down" ? g.navCount + 1 : 1;
+        g.lastNavDir = "Down";
+        enqueueNavKey("Down");
+        flashNavHud("Down", g.navCount);
+      }
+      return;
+    }
+
+    if (g.mode === "rotate") {
+      const curAngle = pointerAngleDeg(e.clientX, e.clientY);
+      let delta = curAngle - g.lastAngle;
+      if (delta > 180) delta -= 360;
+      if (delta < -180) delta += 360;
+      g.lastAngle = curAngle;
+      g.velocity = delta;
+      wheelState.rotationDeg += delta;
+      const detent = Math.round(wheelState.rotationDeg / WHEEL_STEP_DEG);
+      if (detent !== wheelState.lastDetent) {
+        wheelState.lastDetent = detent;
+        if (navigator.vibrate) navigator.vibrate(6);
+      }
+      layoutSkillWheelItems();
+    }
+  });
+
+  const finishRingGesture = (e, cancelled) => {
+    const g = ringGesture;
+    if (!g || (e && e.pointerId !== undefined && e.pointerId !== g.pointerId)) return;
+    ringGesture = null;
+    g.itemBtn?.classList.remove("pressed");
+
+    try {
+      if (e?.pointerId !== undefined && el.skillWheelRing.hasPointerCapture?.(e.pointerId)) {
+        el.skillWheelRing.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+
+    if (g.mode === "dismiss") {
+      const dx = (e?.clientX ?? g.startX) - g.startX;
+      const towardEdge = wheelState.side === "left" ? -dx : dx;
+      el.skillWheel?.classList.remove("dragging-close");
+      if (!cancelled && towardEdge > 42) {
+        closeSkillWheel();
+      } else if (el.skillWheel) {
+        el.skillWheel.style.transform = "";
+      }
+      return;
+    }
+
+    if (g.mode === "nav") {
+      if (!wheelState.navLocked) {
+        wheelState.buttons.get("nav")?.classList.remove("nav-active");
+      }
+      return;
+    }
+
+    if (g.mode === "rotate") {
+      snapSkillWheel(cancelled ? 0 : g.velocity);
+      return;
+    }
+
+    if (!cancelled && g.skillId) {
+      executeWheelSkill(g.skillId);
+    }
+  };
+
+  el.skillWheelRing.addEventListener("pointerup", (e) => finishRingGesture(e, false));
+  el.skillWheelRing.addEventListener("pointercancel", (e) => finishRingGesture(e, true));
+}
+
+// 4) 遮罩层交互：点击空白关闭 / 往回滑关闭 / 上下控制锁定态下支持上下滑动方向键
+let backdropGesture = null;
+
+if (el.skillWheelBackdrop) {
+  el.skillWheelBackdrop.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (!wheelState.open || voicePress || voiceRec) return;
+    backdropGesture = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      mode: "pending", // pending | dismiss | nav
+      navAnchorY: e.clientY,
+      navCount: 0,
+      lastNavDir: "",
+    };
+    try {
+      el.skillWheelBackdrop.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore
+    }
+  });
+
+  el.skillWheelBackdrop.addEventListener("pointermove", (e) => {
+    const g = backdropGesture;
+    if (!g || e.pointerId !== g.pointerId) return;
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const towardEdge = wheelState.side === "left" ? -dx : dx;
+
+    if (g.mode === "pending") {
+      if (Math.hypot(dx, dy) < 12) return;
+      if (towardEdge > 16 && absX > absY * 1.25) {
+        g.mode = "dismiss";
+        el.skillWheel?.classList.add("dragging-close");
+      } else if (wheelState.navLocked && absY > absX) {
+        g.mode = "nav";
+        g.navAnchorY = g.startY;
+      }
+    }
+
+    if (g.mode === "dismiss") {
+      const pull = Math.max(0, Math.min(180, towardEdge));
+      const tx = wheelState.side === "left" ? -pull : pull;
+      if (el.skillWheel) {
+        el.skillWheel.style.transform = `translate3d(${tx}px, 0, 0)`;
+      }
+      return;
+    }
+
+    if (g.mode === "nav") {
+      while (e.clientY - g.navAnchorY <= -WHEEL_NAV_STEP_PX) {
+        g.navAnchorY -= WHEEL_NAV_STEP_PX;
+        g.navCount = g.lastNavDir === "Up" ? g.navCount + 1 : 1;
+        g.lastNavDir = "Up";
+        enqueueNavKey("Up");
+        flashNavHud("Up", g.navCount);
+      }
+      while (e.clientY - g.navAnchorY >= WHEEL_NAV_STEP_PX) {
+        g.navAnchorY += WHEEL_NAV_STEP_PX;
+        g.navCount = g.lastNavDir === "Down" ? g.navCount + 1 : 1;
+        g.lastNavDir = "Down";
+        enqueueNavKey("Down");
+        flashNavHud("Down", g.navCount);
+      }
+    }
+  });
+
+  const finishBackdropGesture = (e, cancelled) => {
+    const g = backdropGesture;
+    if (!g || (e && e.pointerId !== undefined && e.pointerId !== g.pointerId)) return;
+    backdropGesture = null;
+
+    try {
+      if (e?.pointerId !== undefined && el.skillWheelBackdrop.hasPointerCapture?.(e.pointerId)) {
+        el.skillWheelBackdrop.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+
+    if (g.mode === "dismiss") {
+      const dx = (e?.clientX ?? g.startX) - g.startX;
+      const towardEdge = wheelState.side === "left" ? -dx : dx;
+      el.skillWheel?.classList.remove("dragging-close");
+      if (!cancelled && towardEdge > 40) {
+        closeSkillWheel();
+      } else if (el.skillWheel) {
+        el.skillWheel.style.transform = "";
+      }
+      return;
+    }
+
+    if (g.mode === "nav") return;
+
+    if (!cancelled) {
+      closeSkillWheel();
+    }
+  };
+
+  el.skillWheelBackdrop.addEventListener("pointerup", (e) => finishBackdropGesture(e, false));
+  el.skillWheelBackdrop.addEventListener("pointercancel", (e) => finishBackdropGesture(e, true));
+}
+
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (voicePress?.handsFree) {
@@ -2492,6 +3411,8 @@ window.addEventListener("keydown", (e) => {
         abortActiveVoice();
         showToast("已取消语音输入");
       }
+    } else if (wheelState.open && !voicePress && !voiceRec) {
+      closeSkillWheel();
     } else if (voiceMode && !voicePress && !voiceRec) {
       setVoiceMode(false);
     }
@@ -2537,6 +3458,9 @@ if (window.visualViewport) {
     }
     const kbOpen = layoutMaxHeight - vv.height > 110;
     document.documentElement.classList.toggle("keyboard-open", kbOpen);
+    if (kbOpen && wheelState.open) {
+      closeSkillWheel();
+    }
     document.documentElement.style.setProperty("--vvh", `${Math.round(vv.height)}px`);
     document.documentElement.style.setProperty(
       "--vv-top",

@@ -12,7 +12,7 @@
   <link rel="manifest" href="/otty/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/otty/icon.svg" />
   <link rel="apple-touch-icon" href="/otty/icon.svg" />
-  <link rel="stylesheet" href="/otty/styles.css?v=18" />
+  <link rel="stylesheet" href="/otty/styles.css?v=19" />
 </head>
 <body>
   <div id="app">
@@ -192,17 +192,55 @@
     <!-- 轻提示 Toast -->
     <div id="toast" class="toast hidden"></div>
 
-    <!-- 语音录制浮层（支持按住说话/上滑取消，也支持轻点免持录音） -->
+    <!-- 语音录制浮层（支持按住说话/上滑取消，轮盘模式支持上滑直接发送/松手入草稿/下滑取消） -->
     <div id="voice-overlay" class="voice-overlay hidden" aria-live="polite">
       <div class="voice-card">
+        <div id="voice-zone-up" class="voice-zone up hidden">↑ 上滑 直接发送</div>
         <div class="voice-wave">
           <span></span><span></span><span></span><span></span><span></span>
         </div>
         <div id="voice-timer" class="voice-timer">0:00</div>
         <div id="voice-hint" class="voice-hint">松开 识别，上滑 取消</div>
+        <div id="voice-zone-down" class="voice-zone down hidden">↓ 下滑 取消</div>
         <div id="voice-actions" class="voice-actions hidden">
           <button id="btn-voice-cancel" class="voice-action-btn cancel" type="button">取消</button>
           <button id="btn-voice-done" class="voice-action-btn done" type="button">完成识别</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 侧边半透明技能轮盘（主界面右滑→左侧呼出 / 左滑→右侧呼出） -->
+    <div id="skill-wheel-layer" class="skill-wheel-layer hidden" aria-hidden="true">
+      <div id="skill-wheel-backdrop" class="skill-wheel-backdrop"></div>
+      <div id="skill-wheel" class="skill-wheel" data-side="right">
+        <div id="skill-wheel-ring" class="skill-wheel-ring">
+          <div class="skill-wheel-arc-guide" aria-hidden="true"></div>
+          <div class="skill-wheel-center-notch" aria-hidden="true"></div>
+          <div id="skill-wheel-items" class="skill-wheel-items"></div>
+        </div>
+        <button
+          id="skill-wheel-voice"
+          class="skill-wheel-hub"
+          type="button"
+          aria-label="按住语音输入，上滑直接发送，松手填入草稿，下滑取消"
+        >
+          <span class="skill-hub-content">
+            <span class="skill-hub-arrow up">↑ 发送</span>
+            <span class="skill-hub-mic" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="2" width="6" height="12" rx="3"></rect>
+                <path d="M5 10a7 7 0 0 0 14 0"></path>
+                <line x1="12" y1="17" x2="12" y2="22"></line>
+              </svg>
+            </span>
+            <span class="skill-hub-label">按住语音</span>
+            <span class="skill-hub-arrow down">↓ 取消</span>
+          </span>
+        </button>
+        <div id="skill-wheel-nav-hud" class="skill-wheel-nav-hud hidden" aria-live="polite">
+          <span class="nav-hud-arrow up">▲</span>
+          <span id="skill-wheel-nav-text" class="nav-hud-text">上下滑动</span>
+          <span class="nav-hud-arrow down">▼</span>
         </div>
       </div>
     </div>
@@ -314,6 +352,6 @@
     </div>
   </div>
 
-  <script type="module" src="/otty/app.js?v=18"></script>
+  <script type="module" src="/otty/app.js?v=19"></script>
 </body>
 </html>

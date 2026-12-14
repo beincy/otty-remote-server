@@ -521,6 +521,37 @@ html.keyboard-open .m-footer {
 .voice-overlay.cancel .voice-card {
   background: rgba(220, 38, 38, 0.88);
 }
+.voice-overlay.send .voice-card {
+  background: rgba(16, 185, 129, 0.92);
+}
+.voice-zone {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.85);
+  transition: background 0.14s ease, color 0.14s ease, transform 0.14s ease;
+}
+.voice-zone.up {
+  margin-bottom: 10px;
+}
+.voice-zone.down {
+  margin-top: 10px;
+}
+.voice-overlay.send .voice-zone.up {
+  background: rgba(255, 255, 255, 0.26);
+  color: #fff;
+  transform: scale(1.06);
+}
+.voice-overlay.cancel .voice-zone.down {
+  background: rgba(255, 255, 255, 0.26);
+  color: #fff;
+  transform: scale(1.06);
+}
+.voice-overlay.send .voice-wave span {
+  background: #fff;
+}
 .voice-wave {
   display: flex;
   align-items: flex-end;
@@ -1272,6 +1303,327 @@ html.keyboard-open .m-footer {
 }
 .toast.error {
   background: var(--red);
+}
+
+/* 4.5 侧边半透明技能轮盘（主界面左右滑呼出） */
+.skill-wheel-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 68;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+.skill-wheel-layer.open {
+  pointer-events: auto;
+  opacity: 1;
+}
+
+.skill-wheel-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.14);
+  touch-action: none;
+}
+
+.skill-wheel {
+  --wheel-size: 316px;
+  --wheel-radius: 158px;
+  position: fixed;
+  top: var(--wheel-y, 56%);
+  width: var(--wheel-size);
+  height: var(--wheel-size);
+  margin-top: calc(var(--wheel-radius) * -1);
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.skill-wheel.dragging-close {
+  transition: none;
+}
+.skill-wheel[data-side="left"] {
+  left: calc(var(--wheel-radius) * -1);
+  right: auto;
+  transform: translate3d(-176px, 0, 0);
+}
+.skill-wheel[data-side="right"] {
+  right: calc(var(--wheel-radius) * -1);
+  left: auto;
+  transform: translate3d(176px, 0, 0);
+}
+.skill-wheel-layer.open .skill-wheel[data-side="left"],
+.skill-wheel-layer.open .skill-wheel[data-side="right"] {
+  transform: translate3d(0, 0, 0);
+}
+
+.skill-wheel-ring {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at center,
+    rgba(15, 23, 42, 0.28) 0%,
+    rgba(15, 23, 42, 0.56) 46%,
+    rgba(15, 23, 42, 0.72) 100%
+  );
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 12px 38px rgba(15, 23, 42, 0.34),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  overflow: hidden;
+}
+
+.skill-wheel-arc-guide {
+  position: absolute;
+  inset: 38px;
+  border-radius: 50%;
+  border: 1px dashed rgba(255, 255, 255, 0.16);
+  pointer-events: none;
+}
+
+.skill-wheel-center-notch {
+  position: absolute;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  margin-top: -3.5px;
+  border-radius: 50%;
+  background: rgba(96, 165, 250, 0.85);
+  box-shadow: 0 0 10px rgba(96, 165, 250, 0.8);
+  pointer-events: none;
+}
+.skill-wheel[data-side="left"] .skill-wheel-center-notch {
+  right: 5px;
+  left: auto;
+}
+.skill-wheel[data-side="right"] .skill-wheel-center-notch {
+  left: 5px;
+  right: auto;
+}
+
+.skill-wheel-items {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.skill-wheel-item {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 54px;
+  height: 54px;
+  margin-left: -27px;
+  margin-top: -27px;
+  padding: 2px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(30, 41, 59, 0.72);
+  color: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.3);
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.skill-wheel-item.focused {
+  background: rgba(37, 99, 235, 0.56);
+  border-color: rgba(147, 197, 253, 0.75);
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.3), 0 6px 18px rgba(15, 23, 42, 0.35);
+}
+.skill-wheel-item.danger {
+  background: rgba(127, 29, 29, 0.68);
+  border-color: rgba(252, 165, 165, 0.42);
+}
+.skill-wheel-item.danger.focused {
+  background: rgba(220, 38, 38, 0.75);
+  border-color: rgba(254, 202, 202, 0.85);
+}
+.skill-wheel-item.primary {
+  background: rgba(29, 78, 216, 0.68);
+  border-color: rgba(147, 197, 253, 0.55);
+}
+.skill-wheel-item.nav-active {
+  background: rgba(14, 165, 233, 0.88);
+  border-color: #bae6fd;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.45), 0 6px 18px rgba(14, 165, 233, 0.4);
+}
+.skill-wheel-item.pressed {
+  filter: brightness(1.18);
+}
+
+.skill-item-icon {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+.skill-item-label {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.skill-item-sub {
+  font-size: 8.5px;
+  line-height: 1;
+  opacity: 0.78;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  max-width: 46px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-wheel-hub {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 136px;
+  height: 136px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1.5px solid rgba(147, 197, 253, 0.55);
+  background: radial-gradient(
+    circle at center,
+    rgba(37, 99, 235, 0.84) 0%,
+    rgba(29, 78, 216, 0.92) 100%
+  );
+  color: #fff;
+  padding: 0;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  box-shadow:
+    0 8px 24px rgba(37, 99, 235, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.skill-wheel-hub.recording {
+  background: radial-gradient(circle at center, rgba(16, 185, 129, 0.9), rgba(5, 150, 105, 0.96));
+  border-color: rgba(167, 243, 208, 0.85);
+  box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.28), 0 8px 24px rgba(5, 150, 105, 0.45);
+}
+.skill-wheel-hub.send {
+  background: radial-gradient(circle at center, rgba(34, 197, 94, 0.95), rgba(22, 163, 74, 0.98));
+  border-color: #dcfce7;
+  box-shadow: 0 0 0 8px rgba(34, 197, 94, 0.34), 0 8px 26px rgba(22, 163, 74, 0.5);
+}
+.skill-wheel-hub.cancel {
+  background: radial-gradient(circle at center, rgba(239, 68, 68, 0.92), rgba(220, 38, 38, 0.96));
+  border-color: rgba(254, 202, 202, 0.9);
+  box-shadow: 0 0 0 8px rgba(239, 68, 68, 0.3), 0 8px 26px rgba(220, 38, 38, 0.5);
+}
+
+.skill-hub-content {
+  position: absolute;
+  top: 50%;
+  width: 62px;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  pointer-events: none;
+}
+.skill-wheel[data-side="left"] .skill-hub-content {
+  left: 70px;
+  right: auto;
+}
+.skill-wheel[data-side="right"] .skill-hub-content {
+  right: 70px;
+  left: auto;
+}
+
+.skill-hub-mic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+.skill-hub-label {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+.skill-hub-arrow {
+  font-size: 9px;
+  font-weight: 600;
+  opacity: 0.72;
+  line-height: 1;
+  white-space: nowrap;
+}
+.skill-wheel-hub.send .skill-hub-arrow.up,
+.skill-wheel-hub.cancel .skill-hub-arrow.down {
+  opacity: 1;
+  transform: scale(1.12);
+}
+
+.skill-wheel-nav-hud {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 78px;
+  padding: 10px 10px;
+  border-radius: 16px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  color: #f0f9ff;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.34);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: none;
+}
+.skill-wheel[data-side="left"] .skill-wheel-nav-hud {
+  left: 326px;
+  right: auto;
+}
+.skill-wheel[data-side="right"] .skill-wheel-nav-hud {
+  right: 326px;
+  left: auto;
+}
+.nav-hud-arrow {
+  font-size: 13px;
+  opacity: 0.45;
+  transition: opacity 0.1s ease, transform 0.1s ease, color 0.1s ease;
+}
+.skill-wheel-nav-hud.dir-up .nav-hud-arrow.up,
+.skill-wheel-nav-hud.dir-down .nav-hud-arrow.down {
+  opacity: 1;
+  color: #38bdf8;
+  transform: scale(1.25);
+}
+.nav-hud-text {
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-align: center;
 }
 
 /* 5. PC 桌面端全屏分栏布局（Codex 风格左侧 Tabs + 右侧全屏终端） */
